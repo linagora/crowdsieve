@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import * as schema from '../src/db/schema.js';
-import { createStorage, type AlertStorage } from '../src/storage/index.js';
+import { createStorage, type AlertStorage, type StoreAlertsResult } from '../src/storage/index.js';
 import type { Alert } from '../src/models/alert.js';
 import type { FilterEngineResult } from '../src/filters/types.js';
 
@@ -128,6 +128,11 @@ function createMockFilterDetails(
     filtered: false,
     matchedFilters: [],
   }));
+}
+
+/** Row ids of the alerts of a batch that have replicable decisions. */
+function replicableIds(result: StoreAlertsResult): number[] {
+  return result.stored.filter((x) => result.replicableIndices.includes(x.index)).map((x) => x.id);
 }
 
 // Mock getDatabaseContext to use our test database
@@ -365,14 +370,14 @@ describe('Storage Deduplication', () => {
       expect(rows.every((r) => r.replicated === 0)).toBe(true);
 
       // Mark as replicated
-      await storage.markAlertsReplicated(result.replicableIndices);
+      await storage.markAlertsReplicated(replicableIds(result));
 
       // Now replicated
       rows = sqlite.prepare('SELECT replicated FROM alerts').all() as { replicated: number }[];
       expect(rows.every((r) => r.replicated === 1)).toBe(true);
     });
 
-    it('should only mark specific indices as replicated', async () => {
+    it('should only mark the given rows as replicated', async () => {
       const alerts = [
         createMockAlert('uuid-1', 'capi'),
         createMockAlert('uuid-2', 'capi'),
@@ -380,10 +385,10 @@ describe('Storage Deduplication', () => {
       ];
       const filterDetails = createMockFilterDetails(3);
 
-      await storage.storeAlerts(alerts, filterDetails);
+      const result = await storage.storeAlerts(alerts, filterDetails);
 
-      // Only mark index 1 as replicated
-      await storage.markAlertsReplicated([1]);
+      // Only mark the row of index 1 as replicated
+      await storage.markAlertsReplicated([result.stored[1].id]);
 
       const rows = sqlite.prepare('SELECT uuid, replicated FROM alerts ORDER BY uuid').all() as { uuid: string; replicated: number }[];
       expect(rows[0].replicated).toBe(0); // uuid-1
@@ -411,14 +416,14 @@ describe('Storage Deduplication', () => {
       expect(result.replicableIndices).toEqual([0, 2]);
 
       // Mark as replicated
-      await storage.markAlertsReplicated(result.replicableIndices);
+      await storage.markAlertsReplicated(replicableIds(result));
 
       // Both stored alerts should be replicated
       const replicated = sqlite.prepare('SELECT COUNT(*) as count FROM alerts WHERE replicated = 1').get() as { count: number };
       expect(replicated.count).toBe(2);
     });
 
-    it('should handle markAlertsForwarded with correct index mapping', async () => {
+    it('should report the row id of each stored index after skipping', async () => {
       const alerts = [
         createMockAlert('uuid-1', 'capi'), // Index 0 - stored
         createMockAlert('uuid-1', 'capi'), // Index 1 - skipped (duplicate)
@@ -426,14 +431,40 @@ describe('Storage Deduplication', () => {
       ];
       const filterDetails = createMockFilterDetails(3);
 
-      await storage.storeAlerts(alerts, filterDetails);
+      const result = await storage.storeAlerts(alerts, filterDetails);
+      expect(result.stored.map((x) => x.index)).toEqual([0, 2]);
 
-      // Mark index 2 as forwarded (should update uuid-2)
-      await storage.markAlertsForwarded([2]);
+      // Mark the row of index 2 as forwarded (should update uuid-2)
+      await storage.markAlertsForwarded([result.stored.find((x) => x.index === 2)!.id]);
 
       const forwarded = sqlite.prepare('SELECT uuid FROM alerts WHERE forwarded_to_capi = 1').all() as { uuid: string }[];
       expect(forwarded).toHaveLength(1);
       expect(forwarded[0].uuid).toBe('uuid-2');
+    });
+  });
+
+  describe('Overlapping batches (issue #144)', () => {
+    it('marks the rows of the batch that asks, not those of a batch stored since', async () => {
+      // Request A stores [a0]; request B stores [b0, b1] before A gets CAPI's answer.
+      const a = await storage.storeAlerts([createMockAlert('a0', 'capi')], createMockFilterDetails(1));
+      const b = await storage.storeAlerts(
+        [createMockAlert('b0', 'capi'), createMockAlert('b1', 'capi')],
+        createMockFilterDetails(2)
+      );
+
+      // A then marks its only alert, B its second one.
+      await storage.markAlertsForwarded(a.stored.map((x) => x.id));
+      await storage.markAlertsForwarded([b.stored[1].id]);
+      await storage.markAlertsReplicated(a.stored.map((x) => x.id));
+
+      const rows = sqlite
+        .prepare('SELECT uuid, forwarded_to_capi, replicated FROM alerts ORDER BY uuid')
+        .all() as { uuid: string; forwarded_to_capi: number; replicated: number }[];
+      expect(rows).toEqual([
+        { uuid: 'a0', forwarded_to_capi: 1, replicated: 1 },
+        { uuid: 'b0', forwarded_to_capi: 0, replicated: 0 },
+        { uuid: 'b1', forwarded_to_capi: 1, replicated: 0 },
+      ]);
     });
   });
 

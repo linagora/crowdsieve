@@ -188,11 +188,17 @@ const signalsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
     // Store all alerts (both filtered and passed) for dashboard
     // Note: Alerts with crowdsieve-replication origin are automatically skipped by storage
     let replicableIndices: number[] = [];
+    // Index in this batch -> id of its row. Kept per request: the storage is
+    // shared by every request, so batch indices must be resolved here.
+    let storedIds = new Map<number, number>();
+    const idsOf = (indices: number[]): number[] =>
+      indices.map((i) => storedIds.get(i)).filter((id): id is number => id !== undefined);
     try {
       const storeResult = await storage.storeAlerts(alerts, filterResult.filterDetails, {
         logger,
       });
       replicableIndices = storeResult.replicableIndices;
+      storedIds = new Map((storeResult.stored ?? []).map((s) => [s.index, s.id]));
       // Notifications only queue the alerts here; delivery is asynchronous
       // and never delays the answer.
       if (notificationService?.enabled && storeResult.stored?.length) {
@@ -222,7 +228,7 @@ const signalsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
           });
           // Mark alerts as replicated only after replication went through
           if (outcome !== 'refused') {
-            await storage.markAlertsReplicated(replicableIndices);
+            await storage.markAlertsReplicated(idsOf(replicableIndices));
           }
         } catch (err) {
           logger.error({ err }, 'Failed to replicate decisions');
@@ -325,7 +331,7 @@ const signalsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
       // Update storage with forwarded status
       try {
         await storage.markAlertsForwarded(
-          filterResult.filterDetails.filter((d) => !d.filtered).map((d) => d.alertIndex)
+          idsOf(filterResult.filterDetails.filter((d) => !d.filtered).map((d) => d.alertIndex))
         );
       } catch (err) {
         logger.error({ err }, 'Failed to update forwarded status');

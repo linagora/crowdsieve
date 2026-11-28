@@ -139,6 +139,7 @@ async function buildApp(clientValidationEnabled: boolean): Promise<FastifyInstan
   const storage = {
     storeAlerts: vi.fn(async (alerts: unknown[]) => ({
       replicableIndices: alerts.map((_, i) => i),
+      stored: alerts.map((_, i) => ({ index: i, id: 100 + i })),
     })),
     markAlertsReplicated,
     markAlertsForwarded: vi.fn(async () => undefined),
@@ -195,7 +196,10 @@ describe('signals route decision replication', () => {
       }
       if (url.endsWith('/v1/watchers/login')) {
         return new Response(
-          JSON.stringify({ token: 'lapi-token', expire: new Date(Date.now() + 3600_000).toISOString() }),
+          JSON.stringify({
+            token: 'lapi-token',
+            expire: new Date(Date.now() + 3600_000).toISOString(),
+          }),
           { status: 200 }
         );
       }
@@ -292,7 +296,8 @@ describe('signals route decision replication', () => {
       expect(res.statusCode).toBe(200);
       // lapi1 is the sender (JWT id), so only lapi2 receives the decisions.
       expect(lapiAlertPosts()).toEqual(['https://lapi2.example.test/v1/alerts']);
-      expect(markAlertsReplicated).toHaveBeenCalledWith([0]);
+      // Row ids from storeAlerts().stored, not batch indices.
+      expect(markAlertsReplicated).toHaveBeenCalledWith([100]);
     }
   );
 });
