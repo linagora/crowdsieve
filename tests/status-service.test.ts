@@ -475,7 +475,7 @@ describe('signals route and replication hooks', () => {
       'fetch',
       vi.fn(async (input: string | URL) => {
         const url = String(input);
-        if (url.startsWith(CAPI_URL)) return capiResponse();
+        if (new URL(url).origin === CAPI_URL) return capiResponse();
         if (url.endsWith('/v1/watchers/login')) {
           return new Response(
             JSON.stringify({ token: 't', expire: new Date(Date.now() + 3600_000).toISOString() }),

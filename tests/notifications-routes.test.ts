@@ -25,6 +25,8 @@ import { createNotificationService, type NotificationService } from '../src/noti
 
 const API_KEY = 'notifications-test-api-key';
 const DASHBOARD = 'https://crowdsieve.example.com';
+/** DASHBOARD, escaped for use inside a regular expression. */
+const DASHBOARD_RE = DASHBOARD.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const HOOK_TOKEN = 'hook-SECRET-token';
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'crowdsieve-notifications-'));
 const DB_PATH = path.join(TMP, 'crowdsieve.db');
@@ -301,7 +303,7 @@ describe('alert notifications', () => {
     expect(Object.keys(request.body)).toEqual(['text']);
     expect(request.body.text).toMatch(
       new RegExp(
-        `^🚨 \`crowdsecurity/ssh-bf\` from 198\\.51\\.100\\.7 \\(FR\\) on \`qa-agent\` — ${DASHBOARD.replace(/\./g, '\\.')}/alerts/\\d+$`
+        `^🚨 \`crowdsecurity/ssh-bf\` from 198\\.51\\.100\\.7 \\(FR\\) on \`qa-agent\` — ${DASHBOARD_RE}/alerts/\\d+$`
       )
     );
   });
@@ -355,7 +357,7 @@ describe('manual ban and unban notifications', () => {
           duration: '1h',
           type: 'ban',
           reason: 'abuse report',
-          link: expect.stringMatching(new RegExp(`^${DASHBOARD}/alerts/\\d+$`)),
+          link: expect.stringMatching(new RegExp(`^${DASHBOARD_RE}/alerts/\\d+$`)),
         },
       ],
     });
