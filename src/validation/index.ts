@@ -20,6 +20,12 @@ export class ClientValidator {
   private config: ValidationConfig;
   private capiUrl: string;
   private logger: BaseLogger;
+  /**
+   * Validations in progress, by token hash. Concurrent requests carrying the
+   * same new header share one CAPI round-trip, so a late failure of a
+   * duplicate request cannot undo the success of another (issue #145).
+   */
+  private inFlight = new Map<string, Promise<ValidationResult>>();
 
   constructor(config: ValidationConfig, capiUrl: string, logger: BaseLogger) {
     this.config = config;
@@ -36,6 +42,19 @@ export class ClientValidator {
     }
 
     const tokenHash = sha256(authHeader);
+    const pending = this.inFlight.get(tokenHash);
+    if (pending) return pending;
+
+    const validation = this.validateUncached(authHeader, tokenHash);
+    this.inFlight.set(tokenHash, validation);
+    try {
+      return await validation;
+    } finally {
+      this.inFlight.delete(tokenHash);
+    }
+  }
+
+  private async validateUncached(authHeader: string, tokenHash: string): Promise<ValidationResult> {
     const shortHash = tokenHash.substring(0, 8);
 
     // 2. Check memory cache
