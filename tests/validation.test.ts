@@ -349,6 +349,53 @@ describe('ClientValidator', () => {
     expect(persistentCache.store).toHaveLength(0);
   });
 
+  it('shares one CAPI validation between concurrent requests with the same header', async () => {
+    // CAPI accepts the first validation and fails any later one (issue #145):
+    // a duplicate in-flight validation must not turn the success into a
+    // fail-open entry.
+    fetchMock
+      .mockResolvedValueOnce(new Response('{}', { status: 200 }))
+      .mockResolvedValue(new Response('{}', { status: 503 }));
+    const validator = makeValidator();
+
+    const [first, second] = await Promise.all([
+      validator.validate('Bearer fresh'),
+      validator.validate('Bearer fresh'),
+    ]);
+    expect(first).toEqual({ valid: true, reason: 'validated', authenticated: true });
+    expect(second).toEqual(first);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    expect(await validator.validate('Bearer fresh')).toEqual({
+      valid: true,
+      reason: 'cached_memory',
+      authenticated: true,
+    });
+  });
+
+  it('validates again once a shared validation has settled', async () => {
+    fetchMock.mockRejectedValueOnce(new Error('ECONNRESET'));
+    const validator = makeValidator({ failClosed: true });
+
+    const results = await Promise.all([
+      validator.validate('Bearer retry'),
+      validator.validate('Bearer retry'),
+    ]);
+    expect(results.map((r) => r.reason)).toEqual([
+      'capi_error_failclosed',
+      'capi_error_failclosed',
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    capiAnswers(200);
+    expect(await validator.validate('Bearer retry')).toEqual({
+      valid: true,
+      reason: 'validated',
+      authenticated: true,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps authenticating a cached client during a CAPI outage', async () => {
     capiAnswers(200);
     const validator = makeValidator({ failClosed: true });
