@@ -396,8 +396,15 @@ export interface AlertStorage {
     filterDetails: FilterEngineResult['filterDetails'],
     options?: StoreAlertsOptions
   ): Promise<StoreAlertsResult>;
-  markAlertsForwarded(indices: number[]): Promise<void>;
-  markAlertsReplicated(indices: number[]): Promise<void>;
+  /**
+   * Flag rows as forwarded to CAPI. Takes row ids (see
+   * {@link StoreAlertsResult.stored}), never batch indices: batches from
+   * concurrent requests interleave, so an index means nothing outside the
+   * request that stored it.
+   */
+  markAlertsForwarded(alertIds: number[]): Promise<void>;
+  /** Flag rows as replicated. Takes row ids, like {@link AlertStorage.markAlertsForwarded}. */
+  markAlertsReplicated(alertIds: number[]): Promise<void>;
   recordUnbanEvent(input: RecordUnbanEventInput): Promise<number>;
   recordManualBanAuditEvent(input: RecordManualBanAuditEventInput): Promise<number>;
   queryAlerts(query: AlertQuery): Promise<SelectAlert[]>;
@@ -643,14 +650,10 @@ async function recordLocalAuditEvent(input: RecordLocalAuditEventInput): Promise
 }
 
 export function createStorage(): AlertStorage {
-  // Map from original alert index to inserted database ID
-  let lastInsertedIdMap: Map<number, number> = new Map();
-
   return {
     async storeAlerts(alerts, filterDetails, options): Promise<StoreAlertsResult> {
       const { db, schema, isPostgres } = getDatabaseContext();
       const geoipLookup = options?.geoipLookup;
-      lastInsertedIdMap = new Map();
       const replicableIndices: number[] = [];
       const stored: StoredAlertSummary[] = [];
 
@@ -779,7 +782,6 @@ export function createStorage(): AlertStorage {
         }
 
         if (result) {
-          lastInsertedIdMap.set(i, result.id);
           const storedScenario = sanitizeScenario(alert.scenario);
           const storedCountry = geoip?.countryCode || alert.source?.cn;
           stored.push({
@@ -822,43 +824,37 @@ export function createStorage(): AlertStorage {
       return { replicableIndices, stored };
     },
 
-    async markAlertsForwarded(indices) {
+    async markAlertsForwarded(alertIds) {
       const { db, schema, isPostgres } = getDatabaseContext();
       const now = new Date().toISOString();
 
-      for (const index of indices) {
-        const id = lastInsertedIdMap.get(index);
-        if (id !== undefined) {
-          const updateQuery = db
-            .update(schema.alerts)
-            .set({ forwardedToCapi: true, forwardedAt: now })
-            .where(eq(schema.alerts.id, id));
+      for (const id of alertIds) {
+        const updateQuery = db
+          .update(schema.alerts)
+          .set({ forwardedToCapi: true, forwardedAt: now })
+          .where(eq(schema.alerts.id, id));
 
-          if (isPostgres) {
-            await updateQuery;
-          } else {
-            (updateQuery as unknown as { run(): void }).run();
-          }
+        if (isPostgres) {
+          await updateQuery;
+        } else {
+          (updateQuery as unknown as { run(): void }).run();
         }
       }
     },
 
-    async markAlertsReplicated(indices) {
+    async markAlertsReplicated(alertIds) {
       const { db, schema, isPostgres } = getDatabaseContext();
 
-      for (const index of indices) {
-        const id = lastInsertedIdMap.get(index);
-        if (id !== undefined) {
-          const updateQuery = db
-            .update(schema.alerts)
-            .set({ replicated: true })
-            .where(eq(schema.alerts.id, id));
+      for (const id of alertIds) {
+        const updateQuery = db
+          .update(schema.alerts)
+          .set({ replicated: true })
+          .where(eq(schema.alerts.id, id));
 
-          if (isPostgres) {
-            await updateQuery;
-          } else {
-            (updateQuery as unknown as { run(): void }).run();
-          }
+        if (isPostgres) {
+          await updateQuery;
+        } else {
+          (updateQuery as unknown as { run(): void }).run();
         }
       }
     },
