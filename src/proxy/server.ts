@@ -1,4 +1,4 @@
-import Fastify, { FastifyInstance, FastifyError } from 'fastify';
+import Fastify, { FastifyInstance, FastifyError, FastifyRequest } from 'fastify';
 import compress from '@fastify/compress';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
@@ -12,7 +12,18 @@ import type { ReplicationService } from '../replication/index.js';
 import type { StatusService } from '../status/index.js';
 import type { NotificationService } from '../notifications/index.js';
 import type { AppLogger } from '../logging.js';
+import { apiKeyMatches } from '../auth/apiKey.js';
 import { HealthResponse } from './routes/schemas.js';
+import {
+  BodyBudget,
+  BodyLimitError,
+  classifyCapiUrl,
+  readBoundedBody,
+  DEFAULT_LAPI_RATE_LIMIT_MAX,
+  DEFAULT_MAX_PASSTHROUGH_BODY_BYTES,
+  LAPI_RATE_LIMIT_WINDOW_MS,
+  PASSTHROUGH_CONCURRENT_BODIES,
+} from './limits.js';
 
 /**
  * Validate CORS origin - must be empty or a valid URL
@@ -30,6 +41,13 @@ function validateCorsOrigin(origin: string | undefined): string | false {
   } catch {
     return false;
   }
+}
+
+/** Dashboard API and health check; every other URL is LAPI-facing. */
+function isDashboardRoute(request: FastifyRequest): boolean {
+  // Matched route, not the raw URL, which can be written in several ways.
+  const route = request.routeOptions.url;
+  return route !== undefined && (route.startsWith('/api/') || route === '/health');
 }
 
 export interface ProxyServerDeps {
@@ -113,18 +131,13 @@ export async function createProxyServer(deps: ProxyServerDeps): Promise<FastifyI
     max: isNaN(rateLimitMax) || rateLimitMax < 1 ? 100 : rateLimitMax,
     timeWindow: isNaN(rateLimitWindow) || rateLimitWindow < 1000 ? 60000 : rateLimitWindow,
     allowList: (request) => {
-      const url = request.url;
-      // Exclude CrowdSec CAPI passthrough routes from rate limiting
-      if (!url.startsWith('/api/') && url !== '/health') {
+      // LAPI-facing routes have their own, higher limit (see below)
+      if (!isDashboardRoute(request)) {
         return true;
       }
       // Exclude requests with valid dashboard API key (internal server-to-server)
-      if (dashboardApiKey) {
-        // HTTP headers are case-insensitive, check both forms
-        const apiKey = request.headers['x-api-key'] ?? request.headers['X-API-Key'];
-        if (apiKey === dashboardApiKey) {
-          return true;
-        }
+      if (dashboardApiKey && apiKeyMatches(request.headers['x-api-key'], dashboardApiKey)) {
+        return true;
       }
       // In development, exclude localhost requests based on connection IP
       if (process.env.NODE_ENV !== 'production') {
@@ -154,6 +167,40 @@ export async function createProxyServer(deps: ProxyServerDeps): Promise<FastifyI
   app.decorate('statusService', statusService);
   app.decorate('notificationService', notificationService);
 
+  // Rate limit of the LAPI-facing URLs, per client IP. Registered before the
+  // passthrough hook, which answers before any route-level hook runs.
+  const lapiRateLimitMax = config.proxy.lapi_rate_limit_max ?? DEFAULT_LAPI_RATE_LIMIT_MAX;
+  if (lapiRateLimitMax > 0) {
+    const checkLapiRate = app.createRateLimit({
+      max: lapiRateLimitMax,
+      timeWindow: LAPI_RATE_LIMIT_WINDOW_MS,
+      allowList: [],
+    });
+    let lastWarningAt = 0;
+    app.addHook('onRequest', async (request, reply) => {
+      if (isDashboardRoute(request)) return;
+      const rate = await checkLapiRate(request);
+      if (rate.isAllowed || !rate.isExceeded) return;
+      const now = Date.now();
+      if (now - lastWarningAt >= LAPI_RATE_LIMIT_WINDOW_MS) {
+        lastWarningAt = now;
+        logger.warn(
+          { clientIp: request.ip, max: lapiRateLimitMax },
+          'LAPI-side rate limit exceeded (see proxy.lapi_rate_limit_max)'
+        );
+      }
+      return reply
+        .code(429)
+        .header('retry-after', rate.ttlInSeconds)
+        .header('connection', 'close')
+        .send({ error: 'Too many requests' });
+    });
+  }
+
+  const maxPassthroughBody =
+    config.proxy.max_passthrough_body_bytes ?? DEFAULT_MAX_PASSTHROUGH_BODY_BYTES;
+  const passthroughBudget = new BodyBudget(maxPassthroughBody * PASSTHROUGH_CONCURRENT_BODIES);
+
   // CAPI passthrough hook - forwards /v2/* and /v3/* requests to CAPI
   // except /v2/signals which has its own handler with filtering logic
   app.addHook('onRequest', async (request, reply) => {
@@ -167,17 +214,13 @@ export async function createProxyServer(deps: ProxyServerDeps): Promise<FastifyI
     // Skip routes that have their own handlers (signals filtering, usage-metrics
     // capture). Without this, the catch-all forward hook responds before
     // Fastify routing reaches the dedicated route.
-    const handledByOwnRoute =
-      url === '/v2/signals' ||
-      url.startsWith('/v2/signals?') ||
-      url === '/v3/signals' ||
-      url.startsWith('/v3/signals?') ||
-      url === '/v1/usage-metrics' ||
-      url.startsWith('/v1/usage-metrics?') ||
-      url === '/v3/usage-metrics' ||
-      url.startsWith('/v3/usage-metrics?');
-    if (handledByOwnRoute) {
+    const target = classifyCapiUrl(url);
+    if (target === 'own') {
       return;
+    }
+    if (target === 'invalid') {
+      logger.warn({ method: request.method, url, clientIp: request.ip }, 'Refused CAPI path');
+      return reply.code(400).header('connection', 'close').send({ error: 'Invalid path' });
     }
 
     const capiUrl = config.proxy.capi_url;
@@ -185,6 +228,7 @@ export async function createProxyServer(deps: ProxyServerDeps): Promise<FastifyI
 
     logger.debug({ method: request.method, url, clientIp: request.ip }, 'Forwarded request');
 
+    const reservation = passthroughBudget.reserve();
     try {
       // Forward all headers except hop-by-hop headers that shouldn't be proxied
       const headersToSkip = new Set([
@@ -195,6 +239,7 @@ export async function createProxyServer(deps: ProxyServerDeps): Promise<FastifyI
         'content-length',
         'te',
         'trailer',
+        'expect', // already answered by Node, and refused by fetch
         'upgrade',
         // Dashboard credentials / audit identity must never reach CAPI
         'x-api-key',
@@ -210,15 +255,16 @@ export async function createProxyServer(deps: ProxyServerDeps): Promise<FastifyI
         }
       }
 
-      // Read raw body for POST/PUT/PATCH
+      // Read raw body for POST/PUT/PATCH. This hook runs before Fastify's
+      // parsers, so `bodyLimit` does not apply here.
       let body: Buffer | undefined;
       if (['POST', 'PUT', 'PATCH'].includes(request.method)) {
-        const chunks: Buffer[] = [];
-        for await (const chunk of request.raw) {
-          chunks.push(chunk as Buffer);
+        if (Number(request.headers['content-length']) > maxPassthroughBody) {
+          throw new BodyLimitError(413, 'Payload too large');
         }
-        if (chunks.length > 0) {
-          body = Buffer.concat(chunks);
+        const received = await readBoundedBody(request.raw, maxPassthroughBody, reservation);
+        if (received.length > 0) {
+          body = received;
         }
       }
 
@@ -251,8 +297,17 @@ export async function createProxyServer(deps: ProxyServerDeps): Promise<FastifyI
 
       reply.send(Buffer.from(responseBody));
     } catch (err) {
+      if (err instanceof BodyLimitError) {
+        logger.warn({ url, clientIp: request.ip, reason: err.message }, 'Refused request body');
+        return reply
+          .code(err.statusCode)
+          .header('connection', 'close')
+          .send({ error: err.message });
+      }
       logger.error({ err, url }, 'Failed to forward request');
       reply.code(502).send({ error: 'Failed to forward to CAPI' });
+    } finally {
+      reservation.release();
     }
   });
 

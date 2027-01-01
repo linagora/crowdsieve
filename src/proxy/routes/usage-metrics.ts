@@ -26,11 +26,24 @@
 
 import { FastifyRequest, FastifyReply } from 'fastify';
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
+import type { IncomingMessage } from 'node:http';
 import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
 import type { BaseLogger } from 'pino';
-import { buildRowsFromPayload, type UsageMetricsPayload } from '../../metrics/parse.js';
+import {
+  buildRowsFromPayload,
+  MAX_ROWS_PER_PAYLOAD,
+  type UsageMetricsPayload,
+} from '../../metrics/parse.js';
 import { extractJwtMachineId } from '../../auth/jwt.js';
+import {
+  BodyBudget,
+  BodyLimitError,
+  readBoundedBody,
+  DEFAULT_MAX_USAGE_METRICS_BODY_BYTES,
+  USAGE_METRICS_CONCURRENT_BODIES,
+  type BodyReservation,
+} from '../limits.js';
 import {
   ErrorResponse,
   ErrorWithMessageResponse,
@@ -49,6 +62,24 @@ const MAX_UNCOMPRESSED_BYTES = 9 * 1024 * 1024;
 // Delay between background chunk forwards. Spreads load on CAPI and avoids
 // rate limiting if many chunks pile up.
 const BACKGROUND_CHUNK_INTERVAL_MS = 60_000;
+
+// Bodies below this size are parsed without looking at their density.
+const DENSITY_CHECK_MIN_BYTES = 1024 * 1024;
+// A real metric item takes 20 bytes or more per object or array. Denser JSON
+// (`[{},{},...]`) would use many times its size in memory once parsed.
+const MIN_BYTES_PER_CONTAINER = 16;
+
+/** Whether a body holds too many objects and arrays for its size. */
+function isTooDense(body: Buffer): boolean {
+  if (body.length < DENSITY_CHECK_MIN_BYTES) return false;
+  const max = body.length / MIN_BYTES_PER_CONTAINER;
+  let containers = 0;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if ((c === 0x7b || c === 0x5b) && ++containers > max) return true;
+  }
+  return false;
+}
 
 /**
  * Bisect a usage-metrics payload until each chunk's **uncompressed** JSON size
@@ -173,14 +204,41 @@ const usageMetricsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
     }
   }
 
-  const handle = async (
-    request: FastifyRequest<{ Body: UsageMetricsPayload }>,
-    reply: FastifyReply
-  ) => {
-    if (request.validationError) {
-      return reply.code(400).send({ error: request.validationError.message || 'Invalid request' });
-    }
+  const maxBodyBytes =
+    config.proxy.max_usage_metrics_body_bytes ?? DEFAULT_MAX_USAGE_METRICS_BODY_BYTES;
+  const budget = new BodyBudget(maxBodyBytes * USAGE_METRICS_CONCURRENT_BODIES);
+  // Held from the parsing of a body until its handler is done with it.
+  const reservations = new WeakMap<FastifyRequest, BodyReservation>();
 
+  // Own JSON parser (this plugin only), to bound the bodies of all concurrent
+  // requests together: each may be large, and is decompressed beforehand.
+  const parseJson = fastify.getDefaultJsonParser('error', 'error');
+  fastify.removeContentTypeParser('application/json');
+  fastify.addContentTypeParser(
+    'application/json',
+    async (request: FastifyRequest, payload: IncomingMessage) => {
+      const reservation = budget.reserve();
+      try {
+        const body = await readBoundedBody(payload, maxBodyBytes, reservation);
+        if (isTooDense(body)) throw new BodyLimitError(413, 'Payload too complex');
+        const parsed = await new Promise<unknown>((resolve, reject) => {
+          void parseJson(request, body.toString('utf8'), (err, value) =>
+            err ? reject(err) : resolve(value)
+          );
+        });
+        reservations.set(request, reservation);
+        return parsed;
+      } catch (err) {
+        reservation.release();
+        // Aborted or undecodable body
+        (err as { statusCode?: number }).statusCode ??= 400;
+        throw err;
+      }
+    }
+  );
+
+  /** Refuse unknown senders before their body is read. */
+  const authenticate = async (request: FastifyRequest, reply: FastifyReply) => {
     // Optional client validation, identical to /v2/signals.
     if (config.client_validation?.enabled) {
       if (!clientValidator) {
@@ -204,6 +262,15 @@ const usageMetricsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
       return reply
         .code(401)
         .send({ error: 'Unauthorized', message: 'Missing Authorization header' });
+    }
+  };
+
+  const handle = async (
+    request: FastifyRequest<{ Body: UsageMetricsPayload }>,
+    reply: FastifyReply
+  ) => {
+    if (request.validationError) {
+      return reply.code(400).send({ error: request.validationError.message || 'Invalid request' });
     }
 
     const body = request.body ?? {};
@@ -229,6 +296,13 @@ const usageMetricsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
       }
     }
 
+    if (rows.length >= MAX_ROWS_PER_PAYLOAD) {
+      logger.warn(
+        { max: MAX_ROWS_PER_PAYLOAD, machineId: rawMachineId, lapiServerName },
+        'Too many metric blocks in one usage-metrics payload, only the first ones were stored'
+      );
+    }
+
     // No upstream forwarding (test mode): respond 201 like a generic accept.
     if (!config.proxy.forward_enabled) {
       logger.info({ rows: rows.length }, 'Forwarding disabled, usage-metrics stored only');
@@ -240,6 +314,11 @@ const usageMetricsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
     // consumed the underlying stream by now.
     try {
       const capiUrl = config.proxy.capi_url;
+      // Built from the matched route: the raw URL may be written differently.
+      const queryIndex = request.url.indexOf('?');
+      const targetPath = `${request.routeOptions.url}${
+        queryIndex === -1 ? '' : request.url.slice(queryIndex)
+      }`;
 
       // Mirror signals.ts: forward all headers except hop-by-hop ones.
       // We set `Content-Type` and `Content-Encoding` ourselves below so we
@@ -258,7 +337,11 @@ const usageMetricsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
         'accept-encoding',
         'te',
         'trailer',
+        'expect', // already answered by Node, and refused by fetch
         'upgrade',
+        // Dashboard credentials / audit identity must never reach CAPI
+        'x-api-key',
+        'x-crowdsieve-actor',
       ]);
       const forwardHeaders: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -302,7 +385,7 @@ const usageMetricsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
         'Outgoing usage-metrics chunk (debug preview)'
       );
 
-      const response = await fetch(`${capiUrl}${request.url}`, {
+      const response = await fetch(`${capiUrl}${targetPath}`, {
         method: 'POST',
         headers: forwardHeaders,
         body: outgoing,
@@ -325,7 +408,7 @@ const usageMetricsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
         scheduleBackgroundChunks(
           chunks.slice(1),
           capiUrl,
-          request.url,
+          targetPath,
           forwardHeaders,
           config.proxy.timeout_ms,
           logger
@@ -364,10 +447,11 @@ const usageMetricsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
 
   const routeOpts = {
     attachValidation: true,
-    // CrowdSec LAPI relays accumulated bouncer/agent metrics every ~30 min
-    // and the body can easily exceed the 1 MiB default (especially after a
-    // CAPI outage where multiple cycles backlog).
-    bodyLimit: 50 * 1024 * 1024,
+    onRequest: authenticate,
+    // No `bodyLimit` here: CrowdSec LAPI relays accumulated bouncer/agent
+    // metrics every ~30 min and the body can easily exceed the 1 MiB default
+    // (especially after a CAPI outage where multiple cycles backlog). The JSON
+    // parser above applies `proxy.max_usage_metrics_body_bytes` instead.
     schema: {
       tags: ['metrics'],
       summary: 'Intercept CrowdSec LAPI -> CAPI usage-metrics relay',
@@ -381,8 +465,10 @@ const usageMetricsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
         201: SuccessResponse,
         400: ErrorResponse,
         401: ErrorWithMessageResponse,
+        413: ErrorResponse,
         500: ErrorResponse,
         502: ErrorResponse,
+        503: ErrorResponse,
       },
     },
   };
@@ -392,9 +478,13 @@ const usageMetricsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
   // LAPI directly. We register both so that whichever client lands on the
   // CrowdSieve proxy port is captured.
   for (const path of ['/v1/usage-metrics', '/v3/usage-metrics']) {
-    fastify.post(path, routeOpts, (request, reply) =>
-      handle(request as FastifyRequest<{ Body: UsageMetricsPayload }>, reply)
-    );
+    fastify.post(path, routeOpts, async (request, reply) => {
+      try {
+        return await handle(request as FastifyRequest<{ Body: UsageMetricsPayload }>, reply);
+      } finally {
+        reservations.get(request)?.release();
+      }
+    });
   }
 };
 

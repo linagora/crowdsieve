@@ -493,7 +493,11 @@ describe('signals route and replication hooks', () => {
     vi.unstubAllGlobals();
   });
 
-  async function build(service: StatusService, config = buildConfig()) {
+  async function build(
+    service: StatusService,
+    config = buildConfig(),
+    clientValidator?: ClientValidator
+  ) {
     const instance = Fastify({ logger: false }).withTypeProvider<TypeBoxTypeProvider>();
     instance.decorate('config', config);
     instance.decorate('filterEngine', new FilterEngine('block', []));
@@ -502,7 +506,7 @@ describe('signals route and replication hooks', () => {
       markAlertsForwarded: vi.fn(async () => undefined),
     } as unknown as AlertStorage);
     instance.decorate('proxyLogger', logger);
-    instance.decorate('clientValidator', undefined);
+    instance.decorate('clientValidator', clientValidator);
     instance.decorate('replicationService', undefined);
     instance.decorate('statusService', service);
     await instance.register(import('../src/proxy/routes/signals.js'));
@@ -544,15 +548,89 @@ describe('signals route and replication hooks', () => {
     expect(events.map((e) => e.type)).toEqual(['capi_forward_failed']);
   });
 
-  it('records a failure when CAPI rejects the credentials', async () => {
+  /** A validator whose cached answer is `authenticated`, and a config using it. */
+  function validated(authenticated: boolean) {
+    const config = buildConfig();
+    config.client_validation = { ...config.client_validation, enabled: true };
+    const validator = {
+      validate: vi.fn(async () => ({
+        valid: true,
+        reason: authenticated ? 'cached_memory' : 'capi_error_failopen',
+        authenticated,
+      })),
+    } as unknown as ClientValidator;
+    return [config, validator] as const;
+  }
+
+  it('records a failure when CAPI rejects the credentials of a validated sender', async () => {
     capiResponse = () => new Response('unauthorized', { status: 401 });
     const { service } = makeService(buildConfig(), vi.fn() as never);
-    app = await build(service);
+    app = await build(service, ...validated(true));
 
     const res = await app.inject({ method: 'POST', url: '/v3/signals', payload: alerts });
 
     expect(res.statusCode).toBe(401);
     expect(service.getSnapshot().capi.lastError?.message).toContain('401');
+  });
+
+  it.each([400, 401, 403])(
+    'does not let an unvalidated sender change the state with a CAPI %i',
+    async (status) => {
+      capiResponse = () => new Response('no', { status });
+      for (const args of [[], validated(false)] as const) {
+        const { service } = makeService(buildConfig(), vi.fn() as never);
+        const events: StatusEvent[] = [];
+        service.onEvent((e) => events.push(e));
+        app = await build(service, ...args);
+        const post = () =>
+          app.inject({
+            method: 'POST',
+            url: '/v3/signals',
+            headers: { authorization: 'Bearer x' },
+            payload: alerts,
+          });
+
+        expect((await post()).statusCode).toBe(status);
+        expect(service.getSnapshot().capi.state).toBe('idle');
+        expect(events).toEqual([]);
+
+        // Nor hide a real outage.
+        service.recordCapiFailure(1, new Error('down'));
+        await post();
+        expect(service.getSnapshot().capi.state).toBe('failing');
+        await app.close();
+      }
+    }
+  );
+
+  it('ignores a request that could not be sent, from an unvalidated sender only', async () => {
+    for (const error of [
+      new TypeError('invalid header'),
+      new TypeError('fetch failed', { cause: { code: 'UND_ERR_NOT_SUPPORTED' } }),
+    ]) {
+      capiResponse = () => {
+        throw error;
+      };
+      for (const [args, state] of [
+        [[], 'idle'],
+        [validated(true), 'failing'],
+      ] as const) {
+        const { service } = makeService(buildConfig(), vi.fn() as never);
+        app = await build(service, ...args);
+        const res = await app.inject({ method: 'POST', url: '/v3/signals', payload: alerts });
+        expect(res.statusCode).toBe(502);
+        expect(service.getSnapshot().capi.state).toBe(state);
+        await app.close();
+      }
+    }
+  });
+
+  it.each([429, 503])('records a CAPI %i whoever the sender is', async (status) => {
+    capiResponse = () => new Response('no', { status });
+    const { service } = makeService(buildConfig(), vi.fn() as never);
+    app = await build(service);
+    await app.inject({ method: 'POST', url: '/v3/signals', payload: alerts });
+    expect(service.getSnapshot().capi.state).toBe('failing');
   });
 
   it('does not count anything when forwarding is disabled', async () => {

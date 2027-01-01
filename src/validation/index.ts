@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import type { BaseLogger } from 'pino';
 import { LRUCache } from './memory-cache.js';
 import { ValidationCache } from './cache.js';
+import { extractJwtExpiry } from '../auth/jwt.js';
 import type { ValidationConfig, ValidationResult, CacheEntry } from './types.js';
 
 export type { ValidationConfig, ValidationResult } from './types.js';
@@ -57,9 +58,14 @@ export class ClientValidator {
   private async validateUncached(authHeader: string, tokenHash: string): Promise<ValidationResult> {
     const shortHash = tokenHash.substring(0, 8);
 
+    // A cached validation never outlives the token itself: once `exp` has
+    // passed, only CAPI can say whether the header is still accepted.
+    const tokenExpiry = extractJwtExpiry(authHeader) ?? Infinity;
+    const tokenExpired = tokenExpiry <= Date.now();
+
     // 2. Check memory cache
     const memEntry = this.memoryCache.get(tokenHash);
-    if (memEntry && !isExpired(memEntry)) {
+    if (memEntry && !isExpired(memEntry) && (memEntry.failOpen || !tokenExpired)) {
       if (memEntry.failOpen) {
         // A recent fail-open: keep letting the client through without
         // hammering an unavailable CAPI, but never as an authenticated client.
@@ -72,7 +78,7 @@ export class ClientValidator {
 
     // 3. Check SQLite cache (only real CAPI validations are persisted)
     try {
-      const dbEntry = await this.dbCache.lookup(tokenHash);
+      const dbEntry = tokenExpired ? null : await this.dbCache.lookup(tokenHash);
       if (dbEntry && !isExpired(dbEntry)) {
         // Promote to memory cache
         this.memoryCache.set(tokenHash, dbEntry);
@@ -106,7 +112,10 @@ export class ClientValidator {
     }
 
     if (response.ok) {
-      await this.cacheClient(tokenHash, this.config.cacheTtlSeconds);
+      const remainingSeconds = (tokenExpiry - Date.now()) / 1000;
+      if (remainingSeconds > 0) {
+        await this.cacheClient(tokenHash, Math.min(this.config.cacheTtlSeconds, remainingSeconds));
+      }
       this.logger.info({ tokenHash: shortHash }, 'Client validated with CAPI');
       return { valid: true, reason: 'validated', authenticated: true };
     }

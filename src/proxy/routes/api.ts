@@ -1,7 +1,8 @@
 import { FastifyRequest, FastifyReply } from 'fastify';
 import { Type } from 'typebox';
 import type { FastifyPluginAsyncTypebox } from '@fastify/type-provider-typebox';
-import { timingSafeEqual, createHash } from 'crypto';
+import { createHash } from 'crypto';
+import { apiKeyMatches } from '../../auth/apiKey.js';
 import net from 'net';
 import { getIPInfo, extractIpFromValue } from '../../ipinfo/index.js';
 import type { LapiServer } from '../../config/index.js';
@@ -16,6 +17,7 @@ import {
   isSharedOrigin,
   queryLapiDecisions,
   queryLapiDecisionsMerged,
+  splitSharedDecisions,
 } from '../lapiDecisions.js';
 import {
   ActiveDecisionsResponse,
@@ -150,16 +152,6 @@ export function parseIpOrCidr(
   return { valid: false };
 }
 
-/**
- * Constant-time string comparison to prevent timing attacks
- */
-function safeCompare(a: string, b: string): boolean {
-  if (a.length !== b.length) {
-    return false;
-  }
-  return timingSafeEqual(Buffer.from(a), Buffer.from(b));
-}
-
 const apiRoutes: FastifyPluginAsyncTypebox = async (fastify) => {
   const { storage, proxyLogger: logger } = fastify;
 
@@ -174,7 +166,7 @@ const apiRoutes: FastifyPluginAsyncTypebox = async (fastify) => {
     }
 
     const apiKey = request.headers['x-api-key'];
-    if (typeof apiKey !== 'string' || !safeCompare(apiKey, configuredKey)) {
+    if (!apiKeyMatches(apiKey, configuredKey)) {
       return reply.code(401).send({ error: 'Unauthorized' });
     }
   });
@@ -666,77 +658,13 @@ const apiRoutes: FastifyPluginAsyncTypebox = async (fastify) => {
           }))
         );
 
-        // Separate shared decisions (from CAPI/lists) that appear on all servers
-        // from local decisions specific to each server
-        // Note: 'crowdsec' origin means local agent detection, not shared CAPI decisions
-        const sharedOrigins = ['CAPI', 'capi', 'lists'];
-        const sharedDecisionKeys = new Map<
-          string,
-          { decision: (typeof serverResults)[0]['decisions'][0]; count: number }
-        >();
-        const localResults: typeof serverResults = [];
-
-        // First pass: identify potentially shared decisions
-        for (const result of serverResults) {
-          const localDecisions: typeof result.decisions = [];
-
-          for (const decision of result.decisions) {
-            // Check if this decision comes from a shared/central source
-            const isSharedOrigin = sharedOrigins.some((o) =>
-              decision.origin?.toLowerCase().includes(o.toLowerCase())
-            );
-
-            if (isSharedOrigin) {
-              // Create a unique key for this decision (scenario + type + value)
-              const key = `${decision.scenario}|${decision.type}|${decision.value}`;
-              const existing = sharedDecisionKeys.get(key);
-              if (existing) {
-                existing.count++;
-              } else {
-                sharedDecisionKeys.set(key, { decision, count: 1 });
-              }
-            } else {
-              localDecisions.push(decision);
-            }
-          }
-
-          localResults.push({
-            server: result.server,
-            decisions: localDecisions,
-            error: result.error,
-          });
-        }
-
-        // Extract decisions that appear on ALL servers (truly shared)
-        const serverCount = serverResults.filter((r) => !r.error).length;
-        const shared: Array<(typeof serverResults)[0]['decisions'][0]> = [];
-
-        for (const [key, { decision, count }] of sharedDecisionKeys) {
-          if (count >= serverCount && serverCount > 0) {
-            // This decision appears on all working servers - it's shared
-            shared.push(decision);
-          } else {
-            // This decision doesn't appear everywhere - add it back to individual servers
-            for (const result of localResults) {
-              const serverResult = serverResults.find((r) => r.server === result.server);
-              if (serverResult) {
-                // Find the server-specific decision to preserve server-specific fields (id, until, etc.)
-                const serverSpecificDecision = serverResult.decisions.find(
-                  (d) => `${d.scenario}|${d.type}|${d.value}` === key
-                );
-                if (serverSpecificDecision) {
-                  result.decisions.push(serverSpecificDecision);
-                }
-              }
-            }
-          }
-        }
+        const { results, shared } = splitSharedDecisions(serverResults);
 
         logger.info(
           { ip: normalizedIp, serverCount: servers.length, sharedCount: shared.length },
           'Queried decisions across LAPI servers'
         );
-        return reply.send({ ip: normalizedIp, results: localResults, shared });
+        return reply.send({ ip: normalizedIp, results, shared });
       } catch (err) {
         logger.error({ err }, 'Failed to search decisions');
         return reply.code(500).send({ error: 'Failed to search decisions' });

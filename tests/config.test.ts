@@ -450,6 +450,9 @@ describe('loadConfigFromEnv numeric validation', () => {
     'CLIENT_VALIDATION_CACHE_TTL_ERROR',
     'CLIENT_VALIDATION_TIMEOUT_MS',
     'CLIENT_VALIDATION_MAX_MEMORY_ENTRIES',
+    'PROXY_MAX_PASSTHROUGH_BODY_BYTES',
+    'PROXY_MAX_USAGE_METRICS_BODY_BYTES',
+    'LAPI_RATE_LIMIT_MAX',
   ];
   const savedEnv = new Map<string, string | undefined>();
 
@@ -485,6 +488,20 @@ describe('loadConfigFromEnv numeric validation', () => {
       validation_timeout_ms: 5000,
       max_memory_entries: 1000,
       fail_closed: false,
+    });
+  });
+
+  it('should only set the LAPI-side limits when their variables are set', () => {
+    // An undefined key would hide the value of the configuration file.
+    expect(loadConfigFromEnv().proxy).not.toHaveProperty('lapi_rate_limit_max');
+
+    process.env.PROXY_MAX_PASSTHROUGH_BODY_BYTES = '2048';
+    process.env.PROXY_MAX_USAGE_METRICS_BODY_BYTES = '4096';
+    process.env.LAPI_RATE_LIMIT_MAX = '0';
+    expect(loadConfigFromEnv().proxy).toMatchObject({
+      max_passthrough_body_bytes: 2048,
+      max_usage_metrics_body_bytes: 4096,
+      lapi_rate_limit_max: 0,
     });
   });
 
@@ -533,6 +550,9 @@ describe('loadConfigFromEnv numeric validation', () => {
     ['CLIENT_VALIDATION_CACHE_TTL_ERROR', ''],
     ['CLIENT_VALIDATION_TIMEOUT_MS', 'abc'],
     ['CLIENT_VALIDATION_MAX_MEMORY_ENTRIES', '0'],
+    ['PROXY_MAX_PASSTHROUGH_BODY_BYTES', '0'],
+    ['PROXY_MAX_USAGE_METRICS_BODY_BYTES', '50MB'],
+    ['LAPI_RATE_LIMIT_MAX', '-1'],
   ])('should reject %s=%j with an explicit error', (name, value) => {
     if (name.startsWith('POSTGRES_')) {
       process.env.POSTGRES_HOST = 'localhost';

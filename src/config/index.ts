@@ -271,6 +271,13 @@ const ConfigSchema = z.object({
     capi_url: z.string().url().default('https://api.crowdsec.net'),
     timeout_ms: z.number().default(30000),
     forward_enabled: z.boolean().default(true),
+    // Limits of the LAPI-facing side; defaults in src/proxy/limits.ts.
+    // Largest body forwarded to CAPI as is, in bytes
+    max_passthrough_body_bytes: z.number().int().positive().optional(),
+    // Largest usage-metrics body, in bytes after decompression
+    max_usage_metrics_body_bytes: z.number().int().positive().optional(),
+    // Requests per minute and client IP; 0 disables the limit
+    lapi_rate_limit_max: z.number().int().nonnegative().optional(),
   }),
   lapi_servers: z.array(LapiServerSchema).default([]),
   storage: z.object({
@@ -407,6 +414,19 @@ function readIntegerEnv(name: string, defaultValue: string, bounds: IntegerEnvBo
   return value;
 }
 
+/**
+ * Like readIntegerEnv, as an object to spread: an unset variable gives no key,
+ * so that it does not override the value of the configuration file.
+ */
+function optionalIntegerEnv<K extends string>(
+  key: K,
+  name: string,
+  bounds: IntegerEnvBounds
+): { [P in K]?: number } {
+  if (process.env[name] === undefined) return {};
+  return { [key]: readIntegerEnv(name, '', bounds) } as { [P in K]?: number };
+}
+
 export function loadConfigFromEnv(): Partial<Config> {
   // Build PostgreSQL config only if any POSTGRES_* env vars are set
   const hasPostgresConfig =
@@ -434,6 +454,17 @@ export function loadConfigFromEnv(): Partial<Config> {
       capi_url: process.env.CAPI_URL || 'https://api.crowdsec.net',
       timeout_ms: readIntegerEnv('PROXY_TIMEOUT_MS', '30000', POSITIVE_BOUNDS),
       forward_enabled: process.env.FORWARD_ENABLED !== 'false',
+      ...optionalIntegerEnv(
+        'max_passthrough_body_bytes',
+        'PROXY_MAX_PASSTHROUGH_BODY_BYTES',
+        POSITIVE_BOUNDS
+      ),
+      ...optionalIntegerEnv(
+        'max_usage_metrics_body_bytes',
+        'PROXY_MAX_USAGE_METRICS_BODY_BYTES',
+        POSITIVE_BOUNDS
+      ),
+      ...optionalIntegerEnv('lapi_rate_limit_max', 'LAPI_RATE_LIMIT_MAX', NON_NEGATIVE_BOUNDS),
     },
     storage: {
       type: (process.env.STORAGE_TYPE as 'sqlite' | 'postgres') || 'sqlite',

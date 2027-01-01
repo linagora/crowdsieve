@@ -22,7 +22,7 @@ import * as schema from '../src/db/schema.js';
 import { createStorage, type AlertStorage, type NewBouncerMetric } from '../src/storage/index.js';
 import type { Config } from '../src/config/index.js';
 import { createLogger } from '../src/logging.js';
-import { buildRowsFromPayload } from '../src/metrics/parse.js';
+import { buildRowsFromPayload, MAX_ROWS_PER_PAYLOAD } from '../src/metrics/parse.js';
 
 let sqlite: Database.Database;
 
@@ -308,6 +308,35 @@ describe('POST /v1/usage-metrics route', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     const rows = await storage.getBouncerMetrics({});
     expect(rows).toHaveLength(0);
+  });
+
+  it('refuses a missing Authorization before looking at the body', async () => {
+    app = await buildApp(createMockConfig(), storage);
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/usage-metrics',
+      headers: { 'Content-Type': 'application/json' },
+      payload: '{not json',
+    });
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('forwards to the path of the route, however the URL is written', async () => {
+    const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    app = await buildApp(createMockConfig(), storage);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/v1/%75sage-metrics?a=b',
+      headers: { Authorization: 'Bearer x' },
+      payload: {},
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(fetchMock.mock.calls[0][0 as never]).toBe(
+      'https://capi.example.test/v1/usage-metrics?a=b'
+    );
   });
 
   it('maps JWT machine_id to friendly LAPI server name via source_machine_ids', async () => {
@@ -900,6 +929,72 @@ describe('buildRowsFromPayload timestamp validation', () => {
   });
 });
 
+describe('buildRowsFromPayload bounds', () => {
+  const NOW = Date.now();
+  const rowFor = (items: unknown[], ts?: number) =>
+    buildRowsFromPayload(
+      'lapi-1',
+      {
+        remediation_components: [
+          { name: 'fw', metrics: [{ items, meta: { utc_now_timestamp: ts } }] as never },
+        ],
+      },
+      NOW
+    )[0];
+
+  it('refuses a timestamp in the future, except for a small clock skew', () => {
+    const items = [{ name: 'dropped', value: 1 }];
+    expect(rowFor(items, NOW / 1000 + 365 * 86400).collectedAt).toBe(NOW);
+    expect(rowFor(items, NOW / 1000 + 3600).collectedAt).toBe(NOW);
+    expect(rowFor(items, Math.floor(NOW / 1000) + 60).collectedAt).toBe(
+      (Math.floor(NOW / 1000) + 60) * 1000
+    );
+  });
+
+  it('ignores negative and fractional counters, and caps the totals', () => {
+    const row = rowFor([
+      { name: 'dropped', value: -5 },
+      { name: 'dropped', value: 0.5 },
+      { name: 'dropped', value: 7 },
+      { name: 'processed', value: 2_000_000_000 },
+      { name: 'processed', value: 2_000_000_000 },
+      { name: 'bytes', value: 5_000_000_000 },
+    ]);
+    expect(row.droppedItems).toBe(7);
+    expect(row.processedItems).toBe(2_147_483_647);
+    // More than int4 is a plausible byte count.
+    expect(row.bytesProcessed).toBe(5_000_000_000);
+  });
+
+  it('parses a hostile bouncer name in linear time', () => {
+    const start = performance.now();
+    const rows = buildRowsFromPayload(
+      'lapi-1',
+      { remediation_components: [{ name: '@['.repeat(100_000), version: 'v'.repeat(1000) }] },
+      NOW
+    );
+    // The former regex needed more than 10 s.
+    expect(performance.now() - start).toBeLessThan(1000);
+    expect(rows[0].bouncerName).toHaveLength(256);
+    expect(rows[0].version).toHaveLength(256);
+  });
+
+  it('caps the number of rows of one payload', () => {
+    const block = { items: [{ name: 'dropped', value: 1 }] };
+    const rows = buildRowsFromPayload(
+      'lapi-1',
+      {
+        remediation_components: [
+          { name: 'a', metrics: Array(MAX_ROWS_PER_PAYLOAD - 1).fill(block) },
+          { name: 'b', metrics: Array(10).fill(block) },
+        ],
+      },
+      NOW
+    );
+    expect(rows).toHaveLength(MAX_ROWS_PER_PAYLOAD);
+  });
+});
+
 describe('buildRowsFromPayload bouncer name canonicalization', () => {
   const nameOf = (name: string) =>
     buildRowsFromPayload('lapi-1', { remediation_components: [{ name }] }, 1762862400000).map(
@@ -1281,6 +1376,35 @@ describe('Bouncer metrics storage', () => {
     // And the homepage stat sees the canonical 100, not 100 + 999.
     const stats = await storage.getStats();
     expect(stats.blockedRequests).toBe(100);
+  });
+
+  it('never stores a lastSeenAt in the future, and recovers from a stored one', async () => {
+    const year = 365 * 86_400_000;
+    await storage.saveBouncerMetrics([makeRow({ collectedAt: Date.now() + year })]);
+    const [fresh] = await storage.getBouncerNames();
+    expect(fresh.lastSeenAt).toBeLessThanOrEqual(Date.now());
+
+    // Row left by an older version.
+    sqlite.prepare('UPDATE bouncers SET last_seen_at = ?').run(Date.now() + year);
+    const reported = Date.now() - 1000;
+    await storage.saveBouncerMetrics([makeRow({ collectedAt: reported })]);
+    const [repaired] = await storage.getBouncerNames();
+    expect(repaired.lastSeenAt).toBe(reported);
+  });
+
+  it('cleanupBouncerMetrics repairs a dead bouncer dated in the future', async () => {
+    const reported = Date.now() - 86_400_000;
+    const future = Date.now() + 365 * 86_400_000;
+    await storage.saveBouncerMetrics([
+      makeRow({ collectedAt: reported }),
+      makeRow({ collectedAt: future }),
+    ]);
+    sqlite.prepare('UPDATE bouncers SET last_seen_at = ?').run(future);
+
+    expect(await storage.cleanupBouncerMetrics(30)).toBe(1);
+
+    const [bouncer] = await storage.getBouncerNames();
+    expect(bouncer.lastSeenAt).toBe(reported);
   });
 
   it('cleanupBouncerMetrics deletes only old rows', async () => {

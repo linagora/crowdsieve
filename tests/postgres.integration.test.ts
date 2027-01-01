@@ -9,11 +9,13 @@
  *   POSTGRES_HOST, POSTGRES_PORT, POSTGRES_DATABASE, POSTGRES_USER, POSTGRES_PASSWORD
  */
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { initializeDatabase, closeDatabase, getDatabaseContext } from '../src/db/index.js';
 import { createStorage } from '../src/storage/index.js';
 import type { Alert } from '../src/models/alert.js';
 import type { Config } from '../src/config/index.js';
+import { eq } from 'drizzle-orm';
 import pino from 'pino';
 
 // Skip tests if not configured for PostgreSQL
@@ -217,6 +219,108 @@ describePostgres('PostgreSQL Integration', () => {
       );
       // Both snapshots persisted (distinct collectedAt -> not deduped).
       expect(rows).toHaveLength(2);
+    });
+
+    it('should store badly typed alerts and many decisions in one batch', async () => {
+      const decision = createTestAlert().decisions![0];
+      const uuid = `typed-${Date.now()}`;
+      const result = await storage.storeAlerts(
+        [
+          {
+            uuid,
+            scenario: 'typed\u0000',
+            message: 'nul\u0000',
+            events_count: 'x',
+            capacity: 1e12,
+            simulated: 'yes',
+            source: { scope: 'ip', value: '203.0.113.9', latitude: 'x' },
+            decisions: [null, {}, ...Array(1200).fill(decision)],
+          } as unknown as Alert,
+          createTestAlert({ uuid }), // duplicate in the batch
+          createTestAlert(),
+        ],
+        Array.from({ length: 3 }, (_, i) => ({
+          alertIndex: i,
+          filtered: false,
+          matchedFilters: [],
+        }))
+      );
+
+      expect(result.stored.map((x) => x.index)).toEqual([0, 2]);
+      expect(await storage.getAlertDecisions(result.stored[0].id)).toHaveLength(999);
+      await storage.markAlertsForwarded(result.stored.map((x) => x.id));
+      const row = await storage.getAlertById(result.stored[0].id);
+      expect(row).toMatchObject({ eventsCount: null, capacity: null, forwardedToCapi: true });
+    });
+
+    it('should not deadlock on batches holding the same alerts in another order', async () => {
+      for (let round = 0; round < 5; round++) {
+        const batch = Array.from({ length: 100 }, (_, i) =>
+          createTestAlert({ uuid: `order-${Date.now()}-${round}-${i}` })
+        );
+        const details = batch.map((_, i) => ({
+          alertIndex: i,
+          filtered: false,
+          matchedFilters: [],
+        }));
+        const warn = vi.fn();
+        const results = await Promise.all(
+          [batch, [...batch].reverse()].map((alerts) =>
+            storage.storeAlerts(alerts, details, { logger: { warn } })
+          )
+        );
+        expect(results.reduce((n, r) => n + r.stored.length, 0)).toBe(100);
+        expect(warn).not.toHaveBeenCalled();
+      }
+    });
+
+    it('should store the other alerts when one is refused', async () => {
+      // Too long for the index on machine_id, even compressed.
+      const machine_id = randomBytes(9000).toString('base64');
+      const alerts = [createTestAlert(), createTestAlert({ machine_id }), createTestAlert()];
+      const warn = vi.fn();
+      const result = await storage.storeAlerts(
+        alerts,
+        alerts.map((_, i) => ({ alertIndex: i, filtered: false, matchedFilters: [] })),
+        { logger: { warn } }
+      );
+
+      expect(result.stored.map((x) => x.index)).toEqual([0, 2]);
+      for (const { id, index } of result.stored) {
+        expect((await storage.getAlertById(id))?.uuid).toBe(alerts[index].uuid);
+        expect(await storage.getAlertDecisions(id)).toHaveLength(1);
+      }
+      expect(warn).toHaveBeenCalledTimes(1);
+    });
+
+    it('should bound bouncer timestamps and counters', async () => {
+      const bouncerName = `future-${Date.now()}`;
+      const row = {
+        lapiServerName: 'srv1',
+        bouncerName,
+        componentKind: 'remediation',
+        bytesProcessed: 5_000_000_000,
+        metricsJson: '[]',
+      };
+      const reported = Date.now() - 60_000;
+      const lastSeen = async () =>
+        (await storage.getBouncerNames()).find((b) => b.bouncerName === bouncerName)?.lastSeenAt;
+      const poison = async () => {
+        const { db, schema } = getDatabaseContext();
+        await db
+          .update(schema.bouncers)
+          .set({ lastSeenAt: Date.now() + 1e10 })
+          .where(eq(schema.bouncers.bouncerName, bouncerName));
+      };
+
+      await storage.saveBouncerMetrics([{ ...row, collectedAt: reported }]);
+      await poison();
+      await storage.cleanupBouncerMetrics(30);
+      expect(await lastSeen()).toBe(reported);
+
+      await poison();
+      await storage.saveBouncerMetrics([{ ...row, collectedAt: reported + 1000 }]);
+      expect(await lastSeen()).toBe(reported + 1000);
     });
 
     it('should aggregate blockedRequests from remediation metrics (node-postgres QueryResult)', async () => {

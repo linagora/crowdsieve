@@ -11,9 +11,39 @@ import {
   SignalsResponse,
 } from './schemas.js';
 
+/**
+ * What a CAPI answer to forwarded signals says about the forwarding itself.
+ *
+ * The request carries the sender's own credentials, so when the sender was not
+ * validated, a refusal (4xx) only says that this sender is unknown to CAPI: it
+ * is neither a failure nor a success. A 429 is aimed at our address and always
+ * counts as a failure.
+ */
+export function capiHealthOutcome(
+  status: number,
+  senderAuthenticated: boolean
+): 'success' | 'failure' | 'ignored' {
+  if (!senderAuthenticated && status >= 400 && status < 500 && status !== 429) return 'ignored';
+  return isCapiFailureStatus(status) ? 'failure' : 'success';
+}
+
 /** CAPI answers meaning that forwarding does not work (credentials, quota, outage). */
 export function isCapiFailureStatus(status: number): boolean {
   return status >= 500 || status === 401 || status === 403 || status === 429;
+}
+
+/**
+ * Whether a `fetch` exception comes from the network or a timeout, as opposed
+ * to a request that could not be built or sent as given (invalid header...),
+ * which a sender can cause at will and says nothing about CAPI.
+ */
+export function isCapiUnreachableError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') return true;
+  // fetch reports network errors as a TypeError with a cause
+  if (!(err instanceof TypeError) || !err.cause) return false;
+  const code = (err.cause as { code?: unknown }).code;
+  return code !== 'UND_ERR_INVALID_ARG' && code !== 'UND_ERR_NOT_SUPPORTED';
 }
 
 // Maximum number of alerts allowed per batch to prevent DoS
@@ -286,7 +316,11 @@ const signalsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
         'accept-encoding',
         'te',
         'trailer',
+        'expect', // already answered by Node, and refused by fetch
         'upgrade',
+        // Dashboard credentials / audit identity must never reach CAPI
+        'x-api-key',
+        'x-crowdsieve-actor',
       ]);
 
       const forwardHeaders: Record<string, string> = {
@@ -312,14 +346,20 @@ const signalsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
       const responseBody = await response.text();
 
       // Health tracking: CAPI rejecting our credentials, throttling or failing
-      // counts as a forwarding failure, any other answer as a success.
-      if (isCapiFailureStatus(response.status)) {
+      // counts as a forwarding failure.
+      const health = capiHealthOutcome(response.status, validation?.authenticated === true);
+      if (health === 'failure') {
         statusService?.recordCapiFailure(
           crowdsieveFilterResult.alerts.length,
           new Error(`CAPI answered HTTP ${response.status}`)
         );
-      } else {
+      } else if (health === 'success') {
         statusService?.recordCapiSuccess(crowdsieveFilterResult.alerts.length);
+      } else {
+        logger.warn(
+          { status: response.status, clientIp: request.ip },
+          'CAPI refused signals from a sender that was not validated'
+        );
       }
 
       logger.info(
@@ -349,7 +389,9 @@ const signalsRoute: FastifyPluginAsyncTypebox = async (fastify) => {
       return reply.send(responseBody);
     } catch (err) {
       logger.error({ err }, 'Failed to forward to CAPI');
-      statusService?.recordCapiFailure(crowdsieveFilterResult.alerts.length, err);
+      if (validation?.authenticated || isCapiUnreachableError(err)) {
+        statusService?.recordCapiFailure(crowdsieveFilterResult.alerts.length, err);
+      }
       return reply.code(502).send({ error: 'Failed to forward to CAPI' });
     }
   };

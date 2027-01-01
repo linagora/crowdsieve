@@ -253,6 +253,50 @@ describe('ClientValidator', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  describe('token expiry', () => {
+    const bearer = (claims: object) =>
+      `Bearer h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.s`;
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('does not cache a validation beyond the exp of the token', async () => {
+      capiAnswers(200);
+      const exp = Math.floor(Date.now() / 1000) + 600;
+      await makeValidator().validate(bearer({ id: 'm', exp }));
+
+      const [{ ttlSeconds }] = persistentCache.store;
+      expect(ttlSeconds).toBeLessThanOrEqual(600);
+      expect(ttlSeconds).toBeGreaterThan(590);
+    });
+
+    it('asks CAPI again once the token has expired, whatever the caches hold', async () => {
+      capiAnswers(200);
+      const validator = makeValidator();
+      const header = bearer({ id: 'm', exp: Math.floor(Date.now() / 1000) + 600 });
+      await validator.validate(header);
+      // Entry written by an older version, with the full TTL.
+      for (const entry of persistentCache.entries.values()) {
+        entry.expiresAt = new Date(Date.now() + 604_800_000);
+      }
+
+      vi.useFakeTimers({ now: Date.now() + 601_000, toFake: ['Date'] });
+      capiAnswers(401);
+      for (const v of [validator, makeValidator()]) {
+        expect(await v.validate(header)).toEqual({
+          valid: false,
+          reason: 'invalid_credentials',
+          authenticated: false,
+        });
+      }
+
+      // During an outage it may only fail open, without being authenticated.
+      capiAnswers(503);
+      expect((await makeValidator().validate(header)).authenticated).toBe(false);
+    });
+  });
+
   it('authenticates from the persistent cache', async () => {
     capiAnswers(200);
     await makeValidator().validate('Bearer good');
