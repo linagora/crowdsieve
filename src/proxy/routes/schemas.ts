@@ -390,16 +390,30 @@ export const IPInfoResponse = Type.Object({
 // --- Analyzer schemas --------------------------------------------------------
 
 /**
- * Permissive AnalyzerStatus shape. The lastRun field embeds detection results
- * and push results whose shapes are not part of the public API contract, so
- * we use additionalProperties: true rather than enumerating internals.
+ * One flagged group of an analyzer run. The fields are enumerated so that the
+ * serializer drops anything else, such as raw values taken from the logs.
  */
+const AnalyzerDetectionSchema = Type.Object({
+  groupValue: Type.Optional(Type.String()),
+  distinctCount: Type.Optional(Type.Integer()),
+  totalCount: Type.Optional(Type.Integer()),
+  firstSeen: Type.Optional(Type.String()),
+  lastSeen: Type.Optional(Type.String()),
+});
+
+/** An analyzer run. Apart from `results`, its shape is left permissive. */
+const AnalyzerRunSchema = Type.Object(
+  { results: Type.Optional(Type.Array(AnalyzerDetectionSchema)) },
+  { additionalProperties: true }
+);
+
+/** Permissive AnalyzerStatus shape. */
 export const AnalyzerStatusSchema = Type.Object(
   {
     id: Type.String(),
     name: Type.String(),
     enabled: Type.Boolean(),
-    lastRun: Type.Optional(Type.Object({}, { additionalProperties: true })),
+    lastRun: Type.Optional(AnalyzerRunSchema),
     nextRun: Type.Optional(Type.String()),
     intervalMs: Type.Integer(),
   },
@@ -417,12 +431,12 @@ export const AnalyzerDetailResponse = Type.Object({
 });
 
 export const AnalyzerRunsResponse = Type.Object({
-  runs: Type.Array(Type.Object({}, { additionalProperties: true })),
+  runs: Type.Array(AnalyzerRunSchema),
 });
 
 export const AnalyzerRunTriggerResponse = Type.Object({
   success: Type.Boolean(),
-  result: Type.Object({}, { additionalProperties: true }),
+  result: AnalyzerRunSchema,
 });
 
 // --- Health ------------------------------------------------------------------

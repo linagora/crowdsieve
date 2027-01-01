@@ -304,6 +304,36 @@ export function cidrMatches(range: ParsedCidr, ip: ParsedIp): boolean {
   );
 }
 
+/** Whether the top 96 bits are those of an IPv4-mapped address (::ffff:0:0/96). */
+function isMapped(ip: ParsedIp): boolean {
+  return ip.bits === 128 && ip.w0 === 0 && ip.w1 === 0 && ip.w2 === 0xffff;
+}
+
+/**
+ * Turn an IPv4-mapped IPv6 address ("::ffff:1.2.3.4", "::ffff:102:304") into
+ * the IPv4 address it stands for. Any other address is returned as is.
+ */
+export function unmapIp(ip: ParsedIp): ParsedIp {
+  return isMapped(ip) ? { bits: 32, w0: ip.w3, w1: 0, w2: 0, w3: 0 } : ip;
+}
+
+/**
+ * Same as {@link unmapIp} for a range: "::ffff:10.0.0.0/104" becomes
+ * 10.0.0.0/8. A range wider than the mapped block (prefix < 96) stays IPv6.
+ */
+export function unmapCidr(range: ParsedCidr): ParsedCidr {
+  if (range.prefix < 96 || !isMapped(range)) {
+    return range;
+  }
+  const prefix = range.prefix - 96;
+  return { bits: 32, w0: range.w3, w1: 0, w2: 0, w3: 0, prefix, m0: range.m3, m1: 0, m2: 0, m3: 0 };
+}
+
+/** Dotted-quad form of a parsed IPv4 address. */
+export function formatIPv4(ip: ParsedIp): string {
+  return [ip.w0 >>> 24, (ip.w0 >>> 16) & 0xff, (ip.w0 >>> 8) & 0xff, ip.w0 & 0xff].join('.');
+}
+
 /**
  * Test whether `ip` falls inside `cidr`.
  *

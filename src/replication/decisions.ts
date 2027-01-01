@@ -77,8 +77,11 @@ export interface DecisionLimits {
 // IPv4-mapped IPv6 addresses (::ffff:a.b.c.d): a range there is an IPv4 range.
 const IPV4_MAPPED: ParsedCidr = parseCidr('::ffff:0:0/96');
 
-/** Why a range is too broad to be replicated, or null when it is acceptable. */
-function rangeTooBroad(range: ParsedCidr): string | null {
+/**
+ * Why a range is too broad to be replicated, or null when it is acceptable.
+ * Also applied to the ranges pushed by the analyzers.
+ */
+export function rangeTooBroad(range: ParsedCidr): string | null {
   if (range.bits === 32) {
     return range.prefix < MIN_REPLICABLE_IPV4_PREFIX
       ? `IPv4 prefix shorter than /${MIN_REPLICABLE_IPV4_PREFIX}`
