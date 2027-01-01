@@ -29,7 +29,8 @@ export function checkAuthConfiguration(): void {
     if (isAuthModeExplicit()) {
       console.info(
         '[auth] AUTH_MODE=none: dashboard authentication is disabled. Make sure that only ' +
-          'trusted users can reach the dashboard.'
+          'trusted users can reach the dashboard. Host names other than localhost, IP addresses, ' +
+          'names without a dot and the host of NEXTAUTH_URL must be listed in DASHBOARD_ALLOWED_HOSTS.'
       );
     } else {
       console.warn(
@@ -42,6 +43,8 @@ export function checkAuthConfiguration(): void {
           '[auth] Configure OIDC (OIDC_ISSUER, OIDC_CLIENT_ID, SESSION_SECRET) or',
           '[auth] AUTH_MODE=headers, or set AUTH_MODE=none to confirm that access to',
           '[auth] the dashboard is restricted by other means.',
+          '[auth] Host names other than localhost, IP addresses, names without a dot and',
+          '[auth] the host of NEXTAUTH_URL must be listed in DASHBOARD_ALLOWED_HOSTS.',
           '[auth] ********************************************************************',
         ].join('\n')
       );
@@ -70,7 +73,9 @@ export function checkAuthConfiguration(): void {
         '[auth] AUTH_MODE=headers without AUTH_PROXY_SECRET: any client that can reach the ' +
           'dashboard without going through the authenticating proxy can sign in as anyone by ' +
           `sending Auth-* headers.${ipNote} Set AUTH_PROXY_SECRET and make the proxy send it in ` +
-          'the X-Auth-Proxy-Secret header, or make sure that only the proxy can reach the dashboard.'
+          'the X-Auth-Proxy-Secret header, or make sure that only the proxy can reach the dashboard. ' +
+          'Listening on loopback is not enough: a web page opened on that machine can send these ' +
+          'headers through DNS rebinding.'
       );
     } else if (proxySecret.length < MIN_PROXY_SECRET_LENGTH) {
       console.warn(

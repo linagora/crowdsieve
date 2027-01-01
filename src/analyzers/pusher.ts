@@ -3,6 +3,8 @@ import type { Decision } from './config.js';
 import type { DetectionResult } from './detection.js';
 import type { LapiServer } from '../config/index.js';
 import { CROWDSIEVE_VERSION, getMachineToken } from '../auth/machineToken.js';
+import { rangeTooBroad } from '../replication/decisions.js';
+import { formatIPv4, parseCidr, parseIp, unmapCidr, unmapIp } from '../filters/cidr.js';
 
 export interface PushResult {
   server: string;
@@ -10,6 +12,32 @@ export interface PushResult {
   decisionsPushed: number;
   error?: string;
   decisionIds?: string[];
+}
+
+/**
+ * Decision value for a group value read from the logs, or null when it is not
+ * an address (or, for the `range` scope, an address or a CIDR range within the
+ * replication limits: IPv4 /16, IPv6 /32).
+ *
+ * IPv4-mapped values are written as IPv4, which is how LAPI applies them, and
+ * a zone index is dropped. Other spellings are kept.
+ */
+export function toDecisionValue(scope: Decision['scope'], value: string): string | null {
+  const ip = parseIp(value);
+  if (ip !== null) {
+    const unmapped = unmapIp(ip);
+    return unmapped.bits === 32 ? formatIPv4(unmapped) : value.replace(/%.*$/, '');
+  }
+  if (scope !== 'range' || value !== value.trim()) {
+    return null;
+  }
+  try {
+    const range = unmapCidr(parseCidr(value));
+    if (rangeTooBroad(range)) return null;
+    return range.bits === 32 ? `${formatIPv4(range)}/${range.prefix}` : value.replace(/%[^/]*/, '');
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -182,6 +210,7 @@ export async function pushDecisions(
   timeoutMs: number,
   logger: {
     error: (obj: object, msg: string) => void;
+    warn: (obj: object, msg: string) => void;
     debug: (obj: object, msg: string) => void;
     info: (obj: object, msg: string) => void;
   }
@@ -203,8 +232,24 @@ export async function pushDecisions(
     return [];
   }
 
+  // One bad value could make LAPI refuse the whole batch: leave it out.
+  const pushable: DetectionResult[] = [];
+  for (const result of results) {
+    const value = toDecisionValue(decision.scope, result.groupValue);
+    if (value !== null) pushable.push({ ...result, groupValue: value });
+  }
+  if (pushable.length < results.length) {
+    logger.warn(
+      { analyzer: analyzerId, scope: decision.scope, skipped: results.length - pushable.length },
+      'Skipped detections whose group value is not a valid IP address or range, or is too broad'
+    );
+  }
+  if (pushable.length === 0) {
+    return [];
+  }
+
   // Build alert payloads
-  const alerts = buildAlertPayload(results, decision, analyzerId, analyzerVersion);
+  const alerts = buildAlertPayload(pushable, decision, analyzerId, analyzerVersion);
 
   // Push to all target servers in parallel
   const pushResults = await Promise.all(

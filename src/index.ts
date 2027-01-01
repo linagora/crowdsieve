@@ -275,6 +275,18 @@ async function main() {
     }
   }
 
+  if (!config.client_validation.enabled) {
+    logger.warn(
+      {
+        listenPort: config.proxy.listen_port,
+        alertNotifications: config.notifications.targets.some((t) => t.events.includes('alert')),
+      },
+      'SECURITY: client_validation is disabled, so anyone who can reach the proxy port can store ' +
+        'alerts and bouncer metrics and trigger alert notifications. Set ' +
+        'CLIENT_VALIDATION_ENABLED=true, or restrict the port to your LAPIs with a firewall.'
+    );
+  }
+
   // Bouncer metrics are captured by the POST /v1/usage-metrics route
   // (registered in proxy/server.ts). Retention sweeps run alongside the
   // existing daily alert cleanup further below.

@@ -16,7 +16,8 @@ crowdsieve:
   # -- Number of replicas
   # NOTE: When using SQLite (default), you MUST keep replicaCount set to 1
   #       to avoid data corruption. With PostgreSQL (storage.type=postgres),
-  #       you can safely scale to multiple replicas.
+  #       you can scale to multiple replicas. In OIDC mode, revoked sessions
+  #       (back-channel logout, sign-out) are not shared between replicas.
   replicaCount: 1
 
   # -- Deployment update strategy.
@@ -109,6 +110,13 @@ crowdsieve:
     # bundled ingress (e.g. a Traefik IngressRoute / gateway). When empty, it
     # falls back to "https://<ingress.hosts[0].host>" if ingress is enabled.
     publicUrl: ""
+    # -- Extra host names accepted when the dashboard runs without
+    # authentication (protection against DNS rebinding). The ingress hosts,
+    # publicUrl, the service names, localhost and IP addresses are always
+    # accepted. Needed for a name routed by something else than the bundled
+    # ingress, or for an ingress rule without host. "*.example.com" accepts
+    # the subdomains of example.com and "*" disables the check.
+    allowedHosts: []
     # -- API key for dashboard authentication
     # If empty, a random key is auto-generated on each helm install/upgrade.
     # For persistent authentication, set this to a secure value.
@@ -647,8 +655,9 @@ crowdsec:
     # will be effectively disabled.
 
     # -- Extra volume mounts for LAPI
-    # NOTE: The ConfigMap names follow pattern: <release-name>-crowdsieve-<suffix>
-    # If you use fullnameOverride, adjust the ConfigMap names accordingly
+    # NOTE: The Secret and ConfigMap names follow pattern: <fullname>-<suffix>
+    # <fullname> is the release name when it contains "crowdsieve", otherwise
+    # <release-name>-crowdsieve. fullnameOverride replaces it.
     extraVolumeMounts:
       - name: online-api-credentials
         mountPath: /etc/crowdsec/online_api_credentials.yaml
@@ -664,16 +673,17 @@ crowdsec:
       #   readOnly: true
 
     # -- Extra volumes for LAPI
-    # IMPORTANT: Update the ConfigMap names to match your release name!
-    # Pattern: <release-name>-crowdsieve-<suffix>
+    # IMPORTANT: Update the names to match your release name!
+    # Pattern: <fullname>-<suffix> (see extraVolumeMounts above)
     # Example: If your release is named "my-release":
-    #   - CAPI credentials: my-release-crowdsieve-capi-credentials
-    #   - DB config (PostgreSQL): my-release-crowdsieve-crowdsec-db-config
+    #   - CAPI credentials (Secret): my-release-crowdsieve-online-api-credentials,
+    #     or the Secret set in capiCredentials.existingSecret
+    #   - DB config (PostgreSQL, ConfigMap): my-release-crowdsieve-crowdsec-db-config
     extraVolumes: []
     # Example (uncomment and adjust for your release name):
     # - name: online-api-credentials
-    #   configMap:
-    #     name: my-release-crowdsieve-capi-credentials
+    #   secret:
+    #     secretName: my-release-crowdsieve-online-api-credentials
     # # REQUIRED for PostgreSQL: Uncomment when database.type=postgres
     # - name: db-config
     #   configMap:
@@ -766,9 +776,8 @@ capiCredentials:
   login: ""
   # -- Password for CrowdSec enrollment
   password: ""
-  # -- Use existing secret instead of creating one
+  # -- Use existing secret instead of creating one. It must have an
+  # online_api_credentials.yaml key with the whole file (url of CrowdSieve,
+  # login, password) and be mounted through crowdsec.lapi.extraVolumes.
+  # See "Using an existing secret for the CAPI credentials" in the README.
   existingSecret: ""
-  # -- Key in existing secret for login
-  loginKey: "login"
-  # -- Key in existing secret for password
-  passwordKey: "password"

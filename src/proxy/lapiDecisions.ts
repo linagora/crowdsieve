@@ -164,3 +164,66 @@ export async function queryLapiDecisionsMerged(
   const error = results.find((r) => r.error)?.error;
   return error ? { decisions, error } : { decisions };
 }
+
+/** Decisions of one LAPI, as listed by `GET /api/decisions`. */
+export interface ServerDecisions extends LapiDecisionQueryResult {
+  server: string;
+}
+
+/**
+ * Separate the community decisions (CAPI, lists) that every answering server
+ * has from the decisions listed per server. Community decisions missing from
+ * some server are listed after the local ones of each server that has them.
+ *
+ * A range search can return whole blocklists, so each server's decisions are
+ * indexed once: the cost stays linear in the number of decisions.
+ */
+export function splitSharedDecisions(serverResults: readonly ServerDecisions[]): {
+  results: ServerDecisions[];
+  shared: LapiDecisionItem[];
+} {
+  // 'crowdsec' means local agent detection, not a shared CAPI decision.
+  const sharedOrigins = ['capi', 'lists'];
+  const candidates = new Map<string, { decision: LapiDecisionItem; count: number }>();
+  // Server name -> key -> first decision with that key (whatever its origin),
+  // to give back each server its own copy (id, until, etc.).
+  const indexes = new Map<string, Map<string, LapiDecisionItem>>();
+  const results: ServerDecisions[] = [];
+
+  for (const { server, decisions, error } of serverResults) {
+    const local: LapiDecisionItem[] = [];
+    const index = new Map<string, LapiDecisionItem>();
+    for (const decision of decisions) {
+      const key = `${decision.scenario}|${decision.type}|${decision.value}`;
+      if (!index.has(key)) index.set(key, decision);
+
+      const origin = decision.origin.toLowerCase();
+      if (!sharedOrigins.some((o) => origin.includes(o))) {
+        local.push(decision);
+        continue;
+      }
+      const candidate = candidates.get(key);
+      if (candidate) {
+        candidate.count++;
+      } else {
+        candidates.set(key, { decision, count: 1 });
+      }
+    }
+    if (!indexes.has(server)) indexes.set(server, index);
+    results.push({ server, decisions: local, error });
+  }
+
+  const serverCount = serverResults.filter((r) => !r.error).length;
+  const shared: LapiDecisionItem[] = [];
+  for (const [key, { decision, count }] of candidates) {
+    if (count >= serverCount && serverCount > 0) {
+      shared.push(decision);
+      continue;
+    }
+    for (const result of results) {
+      const own = indexes.get(result.server)?.get(key);
+      if (own) result.decisions.push(own);
+    }
+  }
+  return { results, shared };
+}

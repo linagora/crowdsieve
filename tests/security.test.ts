@@ -1,7 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import net from 'net';
+import { readFileSync } from 'fs';
+import { spawnSync } from 'child_process';
 import { ExpressionFilter } from '../src/filters/implementations/expression.js';
 import type { FilterContext } from '../src/filters/types.js';
+import { apiKeyMatches } from '../src/auth/apiKey.js';
 import { MAX_ALERTS_PER_BATCH } from '../src/proxy/routes/signals.js';
 
 /**
@@ -364,5 +367,125 @@ describe('Security - DELETE Decision CSRF Protection', () => {
     // Origins are case-sensitive per RFC 6454
     expect(validateDeleteOrigin('HTTP://LOCALHOST:3000', allowedOrigins).allowed).toBe(false);
     expect(validateDeleteOrigin('http://LOCALHOST:3000', allowedOrigins).allowed).toBe(false);
+  });
+});
+
+const hasHelm = spawnSync('helm', ['version']).status === 0;
+
+describe.skipIf(!hasHelm)('Helm chart: CAPI credentials', () => {
+  const SECRET = 'test-crowdsieve-online-api-credentials';
+  const LEGACY_CONFIG_MAP = 'test-crowdsieve-capi-credentials';
+  const VOLUME = 'crowdsec.lapi.extraVolumes[0]';
+
+  /**
+   * Render the chart and return its manifests by "Kind/name". Fails when two
+   * manifests have the same one.
+   */
+  function renderRelease(release: string, values: string[]): Map<string, string> {
+    const args = values.flatMap((value) => ['--set', value]);
+    const result = spawnSync('helm', ['template', release, 'helm/crowdsieve', ...args], {
+      encoding: 'utf8',
+    });
+    expect(result.status, result.stderr).toBe(0);
+    const manifests = new Map<string, string>();
+    for (const doc of result.stdout.split(/^---$/m)) {
+      const kind = doc.match(/^kind: (\S+)/m)?.[1];
+      const name = doc.match(/^metadata:\n(?: {2}.*\n)*? {2}name: (\S+)/m)?.[1];
+      if (!kind) continue;
+      expect([...manifests.keys()]).not.toContain(`${kind}/${name}`);
+      manifests.set(`${kind}/${name}`, doc);
+    }
+    return manifests;
+  }
+
+  const render = (...values: string[]) => renderRelease('test', values);
+
+  const CREDENTIALS = ['capiCredentials.login=me', 'capiCredentials.password=s3cret-capi'];
+
+  it('stores the password in a Secret only', () => {
+    const manifests = render(
+      ...CREDENTIALS,
+      `${VOLUME}.name=online-api-credentials`,
+      `${VOLUME}.secret.secretName=${SECRET}`
+    );
+
+    expect(manifests.get(`Secret/${SECRET}`)).toContain('password: "s3cret-capi"');
+    const leaks = [...manifests].filter(
+      ([key, doc]) => !key.startsWith('Secret/') && doc.includes('s3cret-capi')
+    );
+    expect(leaks).toEqual([]);
+  });
+
+  it('keeps the ConfigMap for values that still mount it', () => {
+    const manifests = render(
+      ...CREDENTIALS,
+      `${VOLUME}.name=online-api-credentials`,
+      `${VOLUME}.configMap.name=${LEGACY_CONFIG_MAP}`
+    );
+
+    expect(manifests.get(`ConfigMap/${LEGACY_CONFIG_MAP}`)).toContain('password: "s3cret-capi"');
+  });
+
+  it('does not reuse the name of a Secret of the crowdsec subchart', () => {
+    const manifests = renderRelease('crowdsieve', [
+      ...CREDENTIALS,
+      'crowdsec.lapi.persistentVolume.config.enabled=false',
+    ]);
+
+    // The first one is the subchart's.
+    expect(manifests.has('Secret/crowdsieve-capi-credentials')).toBe(true);
+    expect(manifests.get('Secret/crowdsieve-online-api-credentials')).toContain('s3cret-capi');
+  });
+
+  it('accepts a null volume source and allowedHosts as a string', () => {
+    const manifests = render(
+      `${VOLUME}.name=data`,
+      `${VOLUME}.configMap=null`,
+      'crowdsieve.dashboard.allowedHosts=a.example.com\\, b.example.com'
+    );
+
+    expect(manifests.get('Deployment/test-crowdsieve')).toMatch(
+      /value: ".*,a\.example\.com,b\.example\.com"/
+    );
+  });
+
+  it('mounts existingSecret and renders no credentials', () => {
+    const manifests = render(
+      ...CREDENTIALS,
+      'capiCredentials.existingSecret=my-capi',
+      `${VOLUME}.name=online-api-credentials`,
+      `${VOLUME}.secret.secretName=my-capi`
+    );
+
+    expect(manifests.has(`Secret/${SECRET}`)).toBe(false);
+    expect([...manifests.values()].join()).not.toContain('s3cret-capi');
+    expect(manifests.get('Deployment/test-lapi')).toContain('secretName: my-capi');
+  });
+
+  it('passes the ingress hosts to the dashboard', () => {
+    const manifests = render(
+      'crowdsieve.ingress.enabled=true',
+      'crowdsieve.ingress.hosts[0].host=dash.example.com',
+      'crowdsieve.dashboard.allowedHosts[0]=other.example.com'
+    );
+
+    expect(manifests.get('Deployment/test-crowdsieve')).toMatch(
+      /DASHBOARD_ALLOWED_HOSTS\n\s+value: ".*dash\.example\.com,other\.example\.com"/
+    );
+  });
+});
+
+describe('Security - API key comparison', () => {
+  it('accepts only the exact key', () => {
+    expect(apiKeyMatches('secret', 'secret')).toBe(true);
+    for (const wrong of ['secreT', 'secre', 'secret1', '', undefined, ['secret'], 'é'.repeat(6)]) {
+      expect(apiKeyMatches(wrong, 'secret')).toBe(false);
+    }
+  });
+
+  it('is what the rate-limit allowList uses', () => {
+    const source = readFileSync(new URL('../src/proxy/server.ts', import.meta.url), 'utf8');
+    expect(source).not.toMatch(/[!=]==? *dashboardApiKey|dashboardApiKey *[!=]==?/);
+    expect(source).toContain('apiKeyMatches(');
   });
 });

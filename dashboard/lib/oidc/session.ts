@@ -1,7 +1,7 @@
 import { getIronSession, IronSession } from 'iron-session';
 import { cookies, headers } from 'next/headers';
 import { getActorClaim, getSessionSecret } from './config';
-import { isSessionRevoked } from './revocation';
+import { isSessionRevoked, revokeSession } from './revocation';
 import { isLiveSession, SESSION_COOKIE_NAME } from './session-cookie';
 import { getAuthMode } from '../auth/mode';
 import { parseAuthHeaders } from '../auth/headers';
@@ -47,6 +47,10 @@ export interface SessionData {
   expiresAt?: number;
   /** Session ID from OIDC provider (for back-channel logout support) */
   sid?: string;
+  /** Random session ID set at sign-in, revoked by the dashboard's sign-out */
+  id?: string;
+  /** Time of the sign-in (ms), compared with per-user revocations */
+  issuedAt?: number;
   /**
    * Role computed at sign-in from the user's groups (see lib/auth/roles.ts).
    * Missing in sessions sealed before roles existed.
@@ -141,7 +145,7 @@ export async function getSessionRole(): Promise<UserRole> {
  *   `lib/auth/trust.ts`) and carry a non-empty `Auth-Sub`.
  * - OIDC mode: the iron-session cookie must hold a signed-in user (`user`),
  *   an `expiresAt` in the future, and must not have been revoked through
- *   back-channel logout.
+ *   back-channel logout or sign-out.
  *
  * A cookie that cannot be unsealed is treated as no session. Errors about a
  * missing or too short SESSION_SECRET are propagated so that callers can
@@ -168,8 +172,8 @@ export async function isSessionValid(): Promise<boolean> {
   if (!isLiveSession(session)) {
     return false;
   }
-  // Check if session has been revoked via back-channel logout
-  if (isSessionRevoked(session.sid, session.user.sub)) {
+  // Check if session has been revoked via back-channel logout or sign-out
+  if (isSessionRevoked(session.sid, session.user.sub, session)) {
     return false;
   }
   return true;
@@ -177,6 +181,11 @@ export async function isSessionValid(): Promise<boolean> {
 
 export async function clearSession(): Promise<void> {
   const session = await getSession();
+  // Also reject copies of the cookie. Not keyed on the provider's `sid`: it may
+  // be reused at the next sign-in when the SSO session is still open.
+  if (session.id && session.user) {
+    revokeSession(session.id, session.user.sub);
+  }
   session.destroy();
 }
 

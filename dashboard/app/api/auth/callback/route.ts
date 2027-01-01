@@ -37,6 +37,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     const internalUrl = new URL(request.url);
     const externalUrl = new URL(`${baseUrl}${internalUrl.pathname}${internalUrl.search}`);
 
+    // Taken before the exchange, so that a logout received meanwhile applies
+    const issuedAt = Date.now();
+
     // Exchange authorization code for tokens
     // Note: private_key_jwt authentication is configured at discovery time in getOidcClient()
     const tokens = await client.authorizationCodeGrant(oidcClient, externalUrl, {
@@ -81,6 +84,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     session.expiresAt = expiresAt;
     // Store session ID for back-channel logout support
     session.sid = claims.sid as string | undefined;
+    session.id = globalThis.crypto.randomUUID();
+    session.issuedAt = issuedAt;
     session.role = role;
     session.operatorGroups = operatorGroups;
     // Clear temporary auth state

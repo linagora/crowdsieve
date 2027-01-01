@@ -16,6 +16,19 @@ In every mode, including `none`, the dashboard rejects with HTTP **403** any `PO
 
 Behind a reverse proxy that rewrites the `Host` header, make it send `X-Forwarded-Host` (or set `NEXTAUTH_URL`) so that same-origin requests from the dashboard UI are recognized.
 
+### Host names accepted without authentication
+
+In `none` mode, a web page could rebind its own domain name to the address of the dashboard (DNS rebinding) and then read and write through the browser of someone who can reach it. The dashboard therefore answers **403** to any request, `GET` included, whose `Host` or `X-Forwarded-Host` is not one of:
+
+- `localhost`, `*.localhost` or an IP address;
+- a name without a dot, such as a Docker service name;
+- the host of `NEXTAUTH_URL`;
+- a name listed in `DASHBOARD_ALLOWED_HOSTS`, separated by commas. `*.example.com` accepts the subdomains of `example.com`, and `*` disables the check.
+
+Ports are ignored. Rejected names are logged once. The Helm chart passes its ingress hosts, `dashboard.publicUrl` and its service names; add others to `dashboard.allowedHosts`. The `oidc` and `headers` modes do not check host names. In `headers` mode, set [`AUTH_PROXY_SECRET`](#proxy-shared-secret) to be protected.
+
+**Behind a reverse proxy**, the dashboard can only check the name that the proxy forwards. The proxy must keep the original `Host` or send it in `X-Forwarded-Host`, or reject unknown host names itself. NGINX does neither by default: use `proxy_set_header Host $host;`. Otherwise a rebound name that reaches the proxy is not detected.
+
 ### Read-only users and operator groups
 
 By default every signed-in user is an **Operator**: they can ban and unban any IP or range on any LAPI and run analyzers. To open the dashboard to more people (helpdesk, auditors, developers) without that risk, list in `AUTH_OPERATOR_GROUPS` the groups allowed to write. Every other signed-in user is a **Viewer**:
@@ -130,25 +143,26 @@ The session is stored in the encrypted `crowdsieve-session` cookie (iron-session
 
 ### Environment Variables
 
-| Variable                | Required | Default | Description                                                                                                                                                           |
-| ----------------------- | -------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AUTH_MODE`             | No       | auto    | `oidc`, `headers`, or `none`. Auto-detects to `oidc` when `OIDC_ISSUER` + `OIDC_CLIENT_ID` are set, otherwise `none`.                                                 |
-| `OIDC_ISSUER`           | Yes\*    | -       | OIDC provider URL (e.g., `https://auth.example.com/`). \*Required for OIDC mode.                                                                                      |
-| `OIDC_CLIENT_ID`        | Yes\*    | -       | OAuth2 client ID. \*Required for OIDC mode.                                                                                                                           |
-| `OIDC_CLIENT_SECRET`    | No\*     | -       | OAuth2 client secret (\*required for OIDC unless JWS is enabled).                                                                                                     |
-| `AUTH_ACTOR_CLAIM`      | No       | `sub`   | Claim used as audit-log actor. Any non-empty string (e.g. `sub`, `email`, `name`, `preferredUsername`, `familyName`). Wins over `OIDC_ACTOR_CLAIM` when both are set. |
-| `OIDC_ACTOR_CLAIM`      | No       | `sub`   | Legacy alias for `AUTH_ACTOR_CLAIM`. Kept for back-compat.                                                                                                            |
-| `SESSION_SECRET`        | Yes\*    | -       | Session encryption key (minimum 32 characters). \*Required for OIDC mode: without it, sign-in is refused in production (see below).                                   |
-| `SESSION_COOKIE_SECURE` | No       | `true`  | Set to `false` for HTTP-only development.                                                                                                                             |
-| `NEXTAUTH_URL`          | No       | auto    | Base URL for callbacks (auto-detected if not set).                                                                                                                    |
-| `AUTH_PROXY_SECRET`     | No       | -       | (Headers mode only, recommended) Shared secret the proxy must send in the `X-Auth-Proxy-Secret` header. Requests without it get 403.                                  |
-| `TRUSTED_PROXY_IPS`     | No       | -       | (Headers mode only) Allowlist of IPs / IPv4 CIDR ranges for the right-most `X-Forwarded-For` entry. Not a protection against direct access. Empty = no IP check.      |
-| `AUTH_LOGOUT_URL`       | No       | -       | (Headers mode only) External logout URL the dashboard redirects to when a user clicks "Sign out". When unset, the link is hidden.                                     |
-| `AUTH_LOGIN_URL`        | No       | -       | (Headers mode only) External login URL surfaced as a "Go to login portal" button on the headers-mode 401 page.                                                        |
-| `AUTH_OPERATOR_GROUPS`  | No       | -       | Groups allowed to ban, unban and run analyzers; other users are read-only. Empty = everyone. See [Read-only users](#read-only-users-and-operator-groups).             |
-| `OIDC_GROUPS_CLAIM`     | No       | -       | Claim (ID token, else userinfo) that lists the user's groups. Defaults to `groups`.                                                                                   |
-| `OIDC_SCOPES`           | No       | -       | Scopes requested at sign-in. Defaults to `openid email profile` (Dex: add `groups`).                                                                                  |
-| `AUTH_GROUPS_HEADER`    | No       | -       | (Headers mode only) Header with the user's groups, default `X-Forwarded-Groups`. The proxy must set or remove it.                                                     |
+| Variable                  | Required | Default | Description                                                                                                                                                                    |
+| ------------------------- | -------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `AUTH_MODE`               | No       | auto    | `oidc`, `headers`, or `none`. Auto-detects to `oidc` when `OIDC_ISSUER` + `OIDC_CLIENT_ID` are set, otherwise `none`.                                                          |
+| `OIDC_ISSUER`             | Yes\*    | -       | OIDC provider URL (e.g., `https://auth.example.com/`). \*Required for OIDC mode.                                                                                               |
+| `OIDC_CLIENT_ID`          | Yes\*    | -       | OAuth2 client ID. \*Required for OIDC mode.                                                                                                                                    |
+| `OIDC_CLIENT_SECRET`      | No\*     | -       | OAuth2 client secret (\*required for OIDC unless JWS is enabled).                                                                                                              |
+| `AUTH_ACTOR_CLAIM`        | No       | `sub`   | Claim used as audit-log actor. Any non-empty string (e.g. `sub`, `email`, `name`, `preferredUsername`, `familyName`). Wins over `OIDC_ACTOR_CLAIM` when both are set.          |
+| `OIDC_ACTOR_CLAIM`        | No       | `sub`   | Legacy alias for `AUTH_ACTOR_CLAIM`. Kept for back-compat.                                                                                                                     |
+| `SESSION_SECRET`          | Yes\*    | -       | Session encryption key (minimum 32 characters). \*Required for OIDC mode: without it, sign-in is refused in production (see below).                                            |
+| `SESSION_COOKIE_SECURE`   | No       | `true`  | Set to `false` for HTTP-only development.                                                                                                                                      |
+| `NEXTAUTH_URL`            | No       | auto    | Base URL for callbacks (auto-detected if not set).                                                                                                                             |
+| `DASHBOARD_ALLOWED_HOSTS` | No       | -       | (`none` mode only) Extra host names accepted by the dashboard, comma-separated. See [Host names accepted without authentication](#host-names-accepted-without-authentication). |
+| `AUTH_PROXY_SECRET`       | No       | -       | (Headers mode only, recommended) Shared secret the proxy must send in the `X-Auth-Proxy-Secret` header. Requests without it get 403.                                           |
+| `TRUSTED_PROXY_IPS`       | No       | -       | (Headers mode only) Allowlist of IPs / IPv4 CIDR ranges for the right-most `X-Forwarded-For` entry. Not a protection against direct access. Empty = no IP check.               |
+| `AUTH_LOGOUT_URL`         | No       | -       | (Headers mode only) External logout URL the dashboard redirects to when a user clicks "Sign out". When unset, the link is hidden.                                              |
+| `AUTH_LOGIN_URL`          | No       | -       | (Headers mode only) External login URL surfaced as a "Go to login portal" button on the headers-mode 401 page.                                                                 |
+| `AUTH_OPERATOR_GROUPS`    | No       | -       | Groups allowed to ban, unban and run analyzers; other users are read-only. Empty = everyone. See [Read-only users](#read-only-users-and-operator-groups).                      |
+| `OIDC_GROUPS_CLAIM`       | No       | -       | Claim (ID token, else userinfo) that lists the user's groups. Defaults to `groups`.                                                                                            |
+| `OIDC_SCOPES`             | No       | -       | Scopes requested at sign-in. Defaults to `openid email profile` (Dex: add `groups`).                                                                                           |
+| `AUTH_GROUPS_HEADER`      | No       | -       | (Headers mode only) Header with the user's groups, default `X-Forwarded-Groups`. The proxy must set or remove it.                                                              |
 
 The `AUTH_ACTOR_CLAIM` (or legacy `OIDC_ACTOR_CLAIM`) variable controls which
 claim identifies the user that issued or revoked a decision (recorded on every
@@ -307,7 +321,9 @@ Response format:
 
 CrowdSieve supports [OpenID Connect Back-Channel Logout 1.0](https://openid.net/specs/openid-connect-backchannel-1_0.html) for single sign-out. When a user logs out from the OIDC provider, the matching dashboard session is terminated.
 
-> **Hard prerequisite (IdP side):** the OIDC provider **MUST** issue id_tokens that carry a `sid` claim. The dashboard stores `claims.sid` on the session cookie at callback time and revocation is keyed on it: a session without a `sid` cannot be revoked at all. The logout token MUST also carry a matching `sid` (the in-memory revocation store is indexed by `sid`).
+> **IdP side:** to end a single session, the id_token and the logout token must carry the same `sid` claim. The dashboard stores `claims.sid` on the session cookie at callback time. A logout token with a `sub` but no `sid` ends all the sessions that this user opened before it, with or without `sid`. A logout token with a `sid` has no effect on a session whose id_token had none.
+
+> **Limits:** revocations are kept in the memory of the dashboard process, for 14 days. They are lost when it restarts, and are **not shared between replicas**: with several replicas, only the one that received the logout token rejects the session, and the others accept it until it expires (the access token lifetime). The same applies to copies of the cookie after a sign-out from the dashboard. If you rely on back-channel logout, run a single replica, or keep the access token lifetime short.
 
 > **Note:** this endpoint lives on the Next.js dashboard, not on the Fastify backend, so it does **not** appear in the generated `openapi.json` (which only covers the proxy/management API). The reference below is the canonical contract.
 
@@ -334,16 +350,16 @@ A single form-encoded parameter:
 
 The token is decrypted (when JWE is enabled and the token has 5 segments) then signature-verified. Claims are validated per the spec:
 
-| Claim    | Required                             | Validation                                                                                                                              |
-| -------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `iss`    | Yes                                  | Must match the configured `OIDC_ISSUER`.                                                                                                |
-| `aud`    | Yes                                  | Must match the configured `OIDC_CLIENT_ID` (single audience or array containing it).                                                    |
-| `iat`    | Yes                                  | Issued-at timestamp.                                                                                                                    |
-| `jti`    | Yes                                  | Unique token id; tracked in memory for 5 minutes to reject replays. Tokens missing `jti` are rejected.                                  |
-| `events` | Yes                                  | Must contain the key `http://schemas.openid.net/event/backchannel-logout` with an empty object value (per spec).                        |
-| `sid`    | Yes (in practice)                    | Session identifier. Required for revocation to take effect (see prerequisite above) — must match `claims.sid` of the original id_token. |
-| `sub`    | At least one of `sub`/`sid` per spec | Subject identifier. The endpoint accepts `sub`-only logout tokens, but they only revoke if the session itself carries a `sid`.          |
-| `nonce`  | Forbidden                            | Per spec a logout token MUST NOT carry a nonce; the request is rejected if it does.                                                     |
+| Claim    | Required                             | Validation                                                                                                       |
+| -------- | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `iss`    | Yes                                  | Must match the configured `OIDC_ISSUER`.                                                                         |
+| `aud`    | Yes                                  | Must match the configured `OIDC_CLIENT_ID` (single audience or array containing it).                             |
+| `iat`    | Yes                                  | Issued-at timestamp.                                                                                             |
+| `jti`    | Yes                                  | Unique token id; tracked in memory for 5 minutes to reject replays. Tokens missing `jti` are rejected.           |
+| `events` | Yes                                  | Must contain the key `http://schemas.openid.net/event/backchannel-logout` with an empty object value (per spec). |
+| `sid`    | At least one of `sub`/`sid` per spec | Session identifier. Ends only the session whose id_token had the same `sid`.                                     |
+| `sub`    | At least one of `sub`/`sid` per spec | Subject identifier. Without `sid`, ends all the sessions that this user opened before the logout.                |
+| `nonce`  | Forbidden                            | Per spec a logout token MUST NOT carry a nonce; the request is rejected if it does.                              |
 
 #### Responses
 
@@ -357,6 +373,7 @@ The token is decrypted (when JWE is enabled and the token has 5 segments) then s
 ### Features
 
 - Per-session revocation, keyed on the `sid` stored in the session cookie at login time.
+- Per-user revocation with a logout token that has no `sid`.
 - Support for encrypted logout tokens (JWE), decrypted with the dashboard's private key from `JWE_KEYS_PATH`.
 - Signature verification via the provider's JWKS (key rotation handled transparently by `jose`).
 - Replay protection: each accepted `jti` is rejected for the next 5 minutes.
@@ -364,7 +381,7 @@ The token is decrypted (when JWE is enabled and the token has 5 segments) then s
 ### Provider configuration
 
 - Back-channel logout URL: `https://crowdsieve.example.com/api/auth/backchannel-logout`
-- **Back-channel logout session required: `ON`** — this is what makes the IdP include `sid` in id_tokens and in logout tokens. Without it, revocation will be a no-op.
+- **Back-channel logout session required: `ON`** — this is what makes the IdP include `sid` in id_tokens and in logout tokens. Without it, a logout ends all the sessions of the user.
 
 ### Manual smoke test
 
@@ -557,7 +574,7 @@ Look for:
 
 Some deployments sit behind a "handler" reverse proxy (LemonLDAP-NG, NGINX `auth_request`, Apache `mod_auth_*`, Traefik ForwardAuth, etc.) that performs authentication upstream and forwards the user's identity to the protected app via HTTP headers. CrowdSieve supports this model via `AUTH_MODE=headers`.
 
-> **Critical security requirement:** the dashboard must only accept `Auth-*` headers from the authenticating proxy. If a client can reach the dashboard directly, it can spoof any identity. Set `AUTH_PROXY_SECRET` and make the proxy send it in the `X-Auth-Proxy-Secret` header (see [Proxy shared secret](#proxy-shared-secret)), and keep the dashboard unreachable except via the proxy (Kubernetes NetworkPolicy, firewall rules, listening on `127.0.0.1`, etc.). `TRUSTED_PROXY_IPS` does **not** protect against direct access (see [Trusted-proxy IP gating](#trusted-proxy-ip-gating)). Without `AUTH_PROXY_SECRET`, the dashboard logs a warning at startup.
+> **Critical security requirement:** the dashboard must only accept `Auth-*` headers from the authenticating proxy. If a client can reach the dashboard directly, it can spoof any identity. Set `AUTH_PROXY_SECRET` and make the proxy send it in the `X-Auth-Proxy-Secret` header (see [Proxy shared secret](#proxy-shared-secret)), and keep the dashboard unreachable except via the proxy (Kubernetes NetworkPolicy, firewall rules, etc.). Listening on `127.0.0.1` is not enough without `AUTH_PROXY_SECRET`: a web page opened on that machine can reach the dashboard through DNS rebinding and send `Auth-*` headers itself. `TRUSTED_PROXY_IPS` does **not** protect against direct access (see [Trusted-proxy IP gating](#trusted-proxy-ip-gating)). Without `AUTH_PROXY_SECRET`, the dashboard logs a warning at startup.
 
 ### Quick start
 

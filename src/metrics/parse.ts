@@ -63,18 +63,24 @@ const HOT_COUNTER_NAMES = {
 
 type HotCounterKey = (typeof HOT_COUNTER_NAMES)[keyof typeof HOT_COUNTER_NAMES];
 
-/**
- * Largest timestamp (ms) a JavaScript Date can represent. `utc_now_timestamp`
- * values beyond it are unusable and fall back to the synthetic stamp.
- */
-const MAX_COLLECTED_AT_MS = 8_640_000_000_000_000;
+/** How far ahead of our clock a block may be dated (clock skew of the sender). */
+export const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+/** Largest value of the integer counter columns (PostgreSQL int4). */
+const MAX_COUNTER = 2_147_483_647;
+
+/** Rows kept from one payload; the rest is dropped (but still relayed). */
+export const MAX_ROWS_PER_PAYLOAD = 100_000;
+
+/** Maximum stored length of the bouncer name and metadata. */
+const MAX_TEXT_LENGTH = 256;
 
 /**
  * Convert a block's `meta.utc_now_timestamp` (Unix seconds) to the row's
  * `collectedAt` (Unix ms).
  *
- * Only a finite, positive, safe integer within the Date range is accepted;
- * fractions are rounded. Anything else falls back to the unique synthetic
+ * Only a finite, positive value that is not in the future (beyond a small
+ * clock skew) is accepted; fractions are rounded. Anything else falls back to the unique synthetic
  * stamp derived from the caller's fallback and the block index.
  */
 function blockCollectedAt(
@@ -85,7 +91,7 @@ function blockCollectedAt(
   const raw = meta?.utc_now_timestamp;
   if (typeof raw === 'number' && Number.isFinite(raw)) {
     const ms = Math.round(raw * 1000);
-    if (Number.isSafeInteger(ms) && ms > 0 && ms <= MAX_COLLECTED_AT_MS) {
+    if (Number.isSafeInteger(ms) && ms > 0 && ms <= Date.now() + MAX_CLOCK_SKEW_MS) {
       return ms;
     }
   }
@@ -137,6 +143,9 @@ function isBlockForm(metrics: MetricsComponent['metrics']): boolean {
  *   compatibility).
  *
  *   `active_decisions` (unit: "ip") and `bytes` are unaffected.
+ *
+ * Counters are never negative nor fractional: such items are ignored, and the
+ * totals are capped to what the columns can hold.
  */
 function sumItemsByName(items: MetricsItem[]): Record<HotCounterKey, number> {
   const counters: Record<HotCounterKey, number> = {
@@ -156,8 +165,9 @@ function sumItemsByName(items: MetricsItem[]): Record<HotCounterKey, number> {
       continue;
     }
     const value = typeof item.value === 'number' ? item.value : Number(item.value);
-    if (Number.isFinite(value)) {
-      counters[target] += value;
+    if (Number.isSafeInteger(value) && value >= 0) {
+      const max = target === 'bytesProcessed' ? Number.MAX_SAFE_INTEGER : MAX_COUNTER;
+      counters[target] = Math.min(counters[target] + value, max);
     }
   }
   return counters;
@@ -171,23 +181,24 @@ function sumItemsByName(items: MetricsItem[]): Record<HotCounterKey, number> {
  * accumulate consistently across reboots.
  */
 function canonicalizeBouncerName(name: string): string {
-  const match = /@(\[[^\]]+\]|[^@]+)$/.exec(name);
-  if (!match) return name;
+  // No regex here: the name is untrusted and may be long.
+  const at = name.lastIndexOf('@');
+  if (at === -1) return name;
 
-  const captured = match[1];
+  const captured = name.slice(at + 1);
   const address =
     captured.startsWith('[') && captured.endsWith(']') ? captured.slice(1, -1) : captured;
   // Only strip a suffix that really is an IP address, not any hex word.
   if (net.isIP(address) === 0) return name;
 
-  const stripped = name.slice(0, match.index);
+  const stripped = name.slice(0, at);
   // An IP-only name would otherwise become empty: keep the raw name.
   return stripped || name;
 }
 
-/** Keep only strings for the text metadata columns. */
+/** Keep only strings, of a bounded length, for the text metadata columns. */
 function str(v: unknown): string | null {
-  return typeof v === 'string' ? v : null;
+  return typeof v === 'string' ? v.slice(0, MAX_TEXT_LENGTH) : null;
 }
 
 /** Metadata columns shared by every row emitted for a component. */
@@ -226,13 +237,14 @@ function buildRowsForComponent(
   lapiServerName: string,
   component: MetricsComponent,
   kind: ComponentKind,
-  fallbackCollectedAt: number
+  fallbackCollectedAt: number,
+  maxRows: number
 ): NewBouncerMetric[] {
   // The usage-metrics body schema is open: entries may be null or primitives.
   if (!component || typeof component !== 'object') return [];
   const rawName = typeof component.name === 'string' ? component.name.trim() : '';
   if (!rawName) return [];
-  const bouncerName = canonicalizeBouncerName(rawName);
+  const bouncerName = canonicalizeBouncerName(rawName).slice(0, MAX_TEXT_LENGTH);
 
   // Build a "registration-only" row for components that emit no usable
   // metrics (e.g. LemonLDAP-NG / libwww-perl bouncers that query LAPI but
@@ -259,6 +271,7 @@ function buildRowsForComponent(
     const rows: NewBouncerMetric[] = [];
     let blockIndex = 0;
     for (const entry of component.metrics) {
+      if (rows.length >= maxRows) break;
       if (!entry || typeof entry !== 'object') continue;
       const block = entry as MetricsBlock;
       const items: MetricsItem[] = Array.isArray(block.items) ? (block.items as MetricsItem[]) : [];
@@ -338,11 +351,22 @@ export function buildRowsFromPayload(
     ? payload.remediation_components
     : [];
   const logProcessors = Array.isArray(payload.log_processors) ? payload.log_processors : [];
-  for (const component of remediation) {
-    rows.push(...buildRowsForComponent(lapiServerName, component, 'remediation', collectedAt));
-  }
-  for (const component of logProcessors) {
-    rows.push(...buildRowsForComponent(lapiServerName, component, 'log_processor', collectedAt));
+  const components = [
+    ...remediation.map((component) => ({ component, kind: 'remediation' as const })),
+    ...logProcessors.map((component) => ({ component, kind: 'log_processor' as const })),
+  ];
+  for (const { component, kind } of components) {
+    const remaining = MAX_ROWS_PER_PAYLOAD - rows.length;
+    if (remaining <= 0) break;
+    for (const row of buildRowsForComponent(
+      lapiServerName,
+      component,
+      kind,
+      collectedAt,
+      remaining
+    )) {
+      rows.push(row);
+    }
   }
   return rows;
 }

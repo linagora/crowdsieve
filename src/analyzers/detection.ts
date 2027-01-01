@@ -1,14 +1,24 @@
 import type { Detection } from './config.js';
 import type { LogEntry } from './sources/loki.js';
-import { cidrMatches, parseCidr, parseIp, type ParsedCidr } from '../filters/cidr.js';
+import {
+  cidrMatches,
+  parseCidr,
+  parseIp,
+  unmapCidr,
+  unmapIp,
+  type ParsedCidr,
+} from '../filters/cidr.js';
 
+/**
+ * A flagged group. The distinct values themselves (often account names) are
+ * personal data: only their count leaves {@link analyze}.
+ */
 export interface DetectionResult {
   groupValue: string; // e.g., the IP address
   distinctCount: number; // Count of distinct values (e.g., usernames)
   totalCount: number; // Total number of log entries
   firstSeen: string;
   lastSeen: string;
-  distinctValues: string[]; // The actual distinct values (for debugging/display)
 }
 
 export interface AnalysisResult {
@@ -38,7 +48,7 @@ function parseWhitelist(whitelist: readonly unknown[]): ParsedCidr[] {
       continue;
     }
     try {
-      ranges.push(parseCidr(entry));
+      ranges.push(unmapCidr(parseCidr(entry)));
     } catch {
       // Invalid whitelist entry: ignore it.
     }
@@ -46,10 +56,26 @@ function parseWhitelist(whitelist: readonly unknown[]): ParsedCidr[] {
   return ranges;
 }
 
+/** Whether two ranges share addresses: the narrower one is inside the other. */
+function rangesOverlap(a: ParsedCidr, b: ParsedCidr): boolean {
+  return a.prefix <= b.prefix ? cidrMatches(a, b) : cidrMatches(b, a);
+}
+
+/** Parse a group value written as a CIDR range, or null when it is not one. */
+function parseGroupRange(value: string): ParsedCidr | null {
+  if (!value.includes('/') || value !== value.trim()) return null;
+  try {
+    return parseCidr(value);
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Check a group value against parsed whitelist ranges. A value that is not an
- * IP is never whitelisted. Families never cross: an IPv4-mapped address such
- * as "::ffff:10.0.0.1" stays IPv6 and does not match "10.0.0.0/8".
+ * Check a group value against parsed whitelist ranges. A value that is neither
+ * an IP nor a range is never whitelisted; a range is as soon as it overlaps an
+ * entry, since banning it would ban whitelisted addresses. LAPI bans an IPv4-mapped address such as
+ * "::ffff:10.0.0.1" as the IPv4 address, so it matches "10.0.0.0/8" too.
  */
 function isWhitelistedIn(ip: string, ranges: readonly ParsedCidr[]): boolean {
   if (ranges.length === 0) {
@@ -57,10 +83,15 @@ function isWhitelistedIn(ip: string, ranges: readonly ParsedCidr[]): boolean {
   }
   const parsed = parseIp(ip);
   if (parsed === null) {
-    return false;
+    const group = parseGroupRange(ip);
+    if (group === null) return false;
+    const unmappedGroup = unmapCidr(group);
+    return ranges.some((r) => rangesOverlap(r, unmappedGroup) || rangesOverlap(r, group));
   }
+  const unmapped = unmapIp(parsed);
   for (const range of ranges) {
-    if (cidrMatches(range, parsed)) {
+    // The address as written still has to match wide IPv6 ranges ("::/0").
+    if (cidrMatches(range, unmapped) || cidrMatches(range, parsed)) {
       return true;
     }
   }
@@ -192,7 +223,6 @@ export function analyze(
         totalCount: group.count,
         firstSeen: group.firstSeen,
         lastSeen: group.lastSeen,
-        distinctValues: Array.from(group.values).slice(0, 20), // Limit for display
       });
     }
   }

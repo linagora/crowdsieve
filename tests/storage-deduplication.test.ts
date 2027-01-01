@@ -2,7 +2,14 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import * as schema from '../src/db/schema.js';
-import { createStorage, type AlertStorage, type StoreAlertsResult } from '../src/storage/index.js';
+import Fastify from 'fastify';
+import {
+  createStorage,
+  MAX_STORED_DECISIONS_PER_ALERT,
+  type AlertStorage,
+  type StoreAlertsResult,
+} from '../src/storage/index.js';
+import { createLogger } from '../src/logging.js';
 import type { Alert } from '../src/models/alert.js';
 import type { FilterEngineResult } from '../src/filters/types.js';
 
@@ -516,5 +523,157 @@ describe('Storage Deduplication', () => {
       expect(JSON.parse(row.raw_json).scenario).toBe(alert.scenario);
       expect(result.replicableIndices).toEqual([0]);
     });
+  });
+});
+
+describe('Untrusted alert content', () => {
+  let storage: AlertStorage;
+
+  beforeEach(() => {
+    setupTestDatabase();
+    storage = createStorage();
+  });
+
+  afterEach(() => {
+    sqlite.close();
+  });
+
+  /** Status of GET /api/alerts and of the detail of the latest alert. */
+  async function alertRoutes() {
+    process.env.DASHBOARD_API_KEY = 'test-key-untrusted-alerts';
+    const app = Fastify();
+    app.decorate('config', { lapi_servers: [], proxy: {} } as never);
+    app.decorate('storage', storage);
+    app.decorate('proxyLogger', createLogger({ level: 'silent' }));
+    await app.register(import('../src/proxy/routes/api.js'));
+    const headers = { 'x-api-key': 'test-key-untrusted-alerts' };
+    const list = await app.inject({ url: '/api/alerts', headers });
+    const detail = await app.inject({ url: '/api/alerts/1', headers });
+    await app.close();
+    return { list, detail };
+  }
+
+  it('answers 401 to a non-ASCII API key of the expected length', async () => {
+    process.env.DASHBOARD_API_KEY = 'abcd';
+    const app = Fastify();
+    app.decorate('config', { lapi_servers: [], proxy: {} } as never);
+    app.decorate('storage', storage);
+    app.decorate('proxyLogger', createLogger({ level: 'silent' }));
+    await app.register(import('../src/proxy/routes/api.js'));
+    const res = await app.inject({ url: '/api/alerts', headers: { 'x-api-key': 'abc\u00e9' } });
+    await app.close();
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('keeps GET /api/alerts working after badly typed fields', async () => {
+    const alerts = [
+      {
+        scenario: 'x',
+        events_count: 'x',
+        capacity: 1.5,
+        message: { a: 1 },
+        simulated: 'yes',
+        machine_id: ['m'],
+        source: { scope: 'ip', value: '203.0.113.9', latitude: 'x', longitude: {}, cn: 5 },
+      },
+      { scenario: { nested: true }, source: 'none', decisions: 'none' },
+      createMockAlert('valid'),
+    ] as unknown as Alert[];
+
+    const result = await storage.storeAlerts(alerts, createMockFilterDetails(3));
+
+    expect(result.stored).toHaveLength(3);
+    const { list, detail } = await alertRoutes();
+    expect(list.statusCode).toBe(200);
+    expect(list.json()).toHaveLength(3);
+    expect(detail.statusCode).toBe(200);
+    expect(detail.json()).toMatchObject({
+      sourceValue: '203.0.113.9',
+      eventsCount: null,
+      capacity: null,
+      geoLatitude: null,
+    });
+  });
+
+  it('keeps GET /api/alerts working with values stored by an older version', async () => {
+    await storage.storeAlerts([createMockAlert('old')], createMockFilterDetails(1));
+    sqlite.exec("UPDATE alerts SET events_count = 'x', capacity = 1.5, geo_latitude = 'x'");
+
+    const { list, detail } = await alertRoutes();
+    expect(list.statusCode).toBe(200);
+    expect(detail.statusCode).toBe(200);
+  });
+
+  it('stores the valid decisions next to malformed ones, up to a limit', async () => {
+    const alert = createMockAlert('many');
+    const decision = alert.decisions![0];
+    alert.decisions = [
+      null,
+      {},
+      { ...decision, origin: 5 },
+      ...Array(MAX_STORED_DECISIONS_PER_ALERT + 500).fill(decision),
+    ] as unknown as Alert['decisions'];
+    const warn = vi.fn();
+
+    const result = await storage.storeAlerts([alert], createMockFilterDetails(1), {
+      logger: { warn },
+    });
+
+    // {} takes one of the slots, then is left out (NOT NULL columns).
+    const stored = await storage.getAlertDecisions(result.stored[0].id);
+    expect(stored).toHaveLength(MAX_STORED_DECISIONS_PER_ALERT - 1);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(result.replicableIndices).toEqual([0]);
+  });
+
+  it('stores the other alerts when one fails, and reports them in batch order', async () => {
+    sqlite.exec(`CREATE TRIGGER bad BEFORE INSERT ON decisions WHEN NEW.value = 'bad'
+      BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+    const alerts = ['c', 'bad', 'a', 'b'].map((uuid) => createMockAlert(uuid));
+    alerts[1].decisions![0].value = 'bad';
+    const warn = vi.fn();
+
+    const result = await storage.storeAlerts(alerts, createMockFilterDetails(4), {
+      logger: { warn },
+    });
+
+    expect(result.stored.map((x) => x.index)).toEqual([0, 2, 3]);
+    const uuidOf = sqlite.prepare('SELECT uuid FROM alerts WHERE id = ?').pluck();
+    expect(result.stored.map((x) => uuidOf.get(x.id))).toEqual(['c', 'a', 'b']);
+    expect(sqlite.prepare('SELECT COUNT(*) FROM alerts').pluck().get()).toBe(3);
+    expect(sqlite.prepare('SELECT COUNT(*) FROM decisions').pluck().get()).toBe(3);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ index: 1 }), expect.any(String));
+  });
+
+  it('does not retry one by one when the database itself fails', async () => {
+    const transaction = vi.spyOn(sqlite, 'transaction').mockImplementation(() => {
+      throw Object.assign(new Error('disk full'), { code: 'SQLITE_FULL' });
+    });
+    await expect(
+      storage.storeAlerts(
+        [createMockAlert('x'), createMockAlert('y')],
+        createMockFilterDetails(2)
+      )
+    ).rejects.toThrow();
+    expect(transaction).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes a batch in a single transaction', async () => {
+    const exec: string[] = [];
+    const original = sqlite.prepare.bind(sqlite);
+    vi.spyOn(sqlite, 'prepare').mockImplementation(((source: string) => {
+      const statement = original(source);
+      if (/^insert/i.test(source)) exec.push(sqlite.inTransaction ? 'in' : 'out');
+      return statement;
+    }) as never);
+    const transaction = vi.spyOn(sqlite, 'transaction');
+    const alerts = Array.from({ length: 50 }, (_, i) => createMockAlert(`t-${i}`));
+
+    await storage.storeAlerts(alerts, createMockFilterDetails(50));
+
+    expect(transaction).toHaveBeenCalledTimes(1);
+    // 50 alerts, and their decisions in one statement.
+    expect(exec).toEqual(Array(51).fill('in'));
   });
 });

@@ -255,6 +255,23 @@ describe('signals route decision replication', () => {
     expect(lapiAlertPosts()).toEqual([]);
   });
 
+  it('does not replicate from a token that expired after its validation', async () => {
+    app = await buildApp(false);
+    const exp = Math.floor(Date.now() / 1000) + 600;
+    const header = `Bearer ${makeJwt({ id: TRUSTED_CAPI_MACHINE, exp })}`;
+    await post([signal('203.0.113.7')], header);
+    expect(lapiAlertPosts()).toHaveLength(1);
+
+    vi.useFakeTimers({ now: Date.now() + 601_000, toFake: ['Date'] });
+    try {
+      capiStatus = 401;
+      await post([signal('203.0.113.8')], header);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(lapiAlertPosts()).toHaveLength(1);
+  });
+
   it('rejects the request when CAPI answers 400 and client validation is enabled', async () => {
     app = await buildApp(true);
     capiStatus = 400;

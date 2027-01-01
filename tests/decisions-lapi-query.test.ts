@@ -17,6 +17,8 @@ import {
   LOCAL_DECISION_ORIGINS,
   isSharedOrigin,
   normalizeLapiDecision,
+  splitSharedDecisions,
+  type LapiDecisionItem,
 } from '../src/proxy/lapiDecisions.js';
 import { MAX_ACTIVE_DECISIONS_PER_SERVER } from '../src/proxy/routes/api.js';
 
@@ -191,7 +193,65 @@ describe('lapiDecisions helpers', () => {
   });
 });
 
+describe('splitSharedDecisions', () => {
+  it('reads each decision a bounded number of times when the blocklists differ', () => {
+    const SIZE = 2000;
+    let reads = 0;
+    // Counts the reads of `value`, which every key comparison needs.
+    const blocklist = (firstId: number): LapiDecisionItem[] =>
+      Array.from({ length: SIZE }, (_, i) => {
+        const id = firstId + i;
+        const item = { ...decision(id, ''), origin: 'CAPI' };
+        return Object.defineProperty(item, 'value', {
+          get: () => {
+            reads++;
+            return `value-${id}`;
+          },
+        });
+      });
+    const a = blocklist(0);
+    const b = blocklist(SIZE);
+
+    const { results, shared } = splitSharedDecisions([
+      { server: 'a', decisions: a },
+      { server: 'b', decisions: b },
+    ]);
+
+    expect(shared).toEqual([]);
+    expect(results.map((r) => r.decisions.length)).toEqual([SIZE, SIZE]);
+    expect(results[0].decisions[0]).toBe(a[0]);
+    expect(results[1].decisions[SIZE - 1]).toBe(b[SIZE - 1]);
+    expect(reads).toBeLessThanOrEqual(10 * SIZE);
+  });
+});
+
 describe('GET /api/decisions (search)', () => {
+  it('lists common community decisions once, and the others after the local ones', async () => {
+    const capi = { origin: 'CAPI', scenario: 'ssh-bf' };
+    answers['lapi-a.test:8080'] = () => ({
+      status: 200,
+      body: [
+        decision(1, '192.0.2.1', capi),
+        decision(2, '192.0.2.2', capi),
+        decision(3, '192.0.2.3'),
+        decision(4, '192.0.2.4', { origin: 'lists', scenario: 'ssh-bf' }),
+      ],
+    });
+    answers['lapi-b.test:8080'] = () => ({
+      status: 200,
+      body: [
+        decision(11, '192.0.2.5', capi),
+        decision(12, '192.0.2.2', capi),
+        decision(13, '192.0.2.6'),
+      ],
+    });
+    const body = (await get('/api/decisions?ip=192.0.2.0/24')).json();
+    const ids = (list: Array<{ id: number }>) => list.map((d) => d.id);
+    expect(ids(body.shared)).toEqual([2]);
+    expect(ids(body.results[0].decisions)).toEqual([3, 1, 4]);
+    expect(ids(body.results[1].decisions)).toEqual([13, 11]);
+  });
+
   it('looks a single IP up with ip= (unchanged behaviour)', async () => {
     answers['lapi-a.test:8080'] = () => ({ status: 200, body: [decision(1, '203.0.113.7')] });
     const res = await get('/api/decisions?ip=203.0.113.7');

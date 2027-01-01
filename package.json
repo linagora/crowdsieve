@@ -1,6 +1,6 @@
 {
   "name": "crowdsieve",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "CrowdSieve - CrowdSec CAPI filtering proxy with dashboard",
   "license": "AGPL-3.0-only",
   "type": "module",
@@ -87,6 +87,7 @@
     "node": ">=22.0.0"
   },
   "overrides": {
+    "glob": "^15.0.14",
     "minimatch": "^11.0.1",
     "sharp": "^0.35.3",
     "next": {

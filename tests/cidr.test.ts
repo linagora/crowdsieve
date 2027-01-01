@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { cidrContains, cidrMatches, parseCidr, parseIp } from '../src/filters/cidr.js';
+import {
+  cidrContains,
+  cidrMatches,
+  formatIPv4,
+  parseCidr,
+  parseIp,
+  unmapCidr,
+  unmapIp,
+} from '../src/filters/cidr.js';
 
 describe('cidrContains - IPv4', () => {
   it('should match an address inside the range', () => {
@@ -309,5 +317,31 @@ describe('cidrMatches', () => {
     expect(cidrMatches(parseCidr('::1/128'), ip('::2'))).toBe(false);
     expect(cidrMatches(parseCidr('128.0.0.0/1'), ip('255.0.0.1'))).toBe(true);
     expect(cidrMatches(parseCidr('128.0.0.0/1'), ip('127.255.255.255'))).toBe(false);
+  });
+});
+
+describe('unmapIp / unmapCidr', () => {
+  it('should turn IPv4-mapped addresses into IPv4 and leave the others alone', () => {
+    for (const mapped of ['::ffff:192.168.1.1', '::FFFF:c0a8:101', '0:0:0:0:0:ffff:c0a8:0101']) {
+      expect(unmapIp(parseIp(mapped)!)).toEqual(parseIp('192.168.1.1'));
+    }
+    for (const other of ['192.168.1.1', '::192.168.1.1', '::1', '64:ff9b::c0a8:101']) {
+      expect(unmapIp(parseIp(other)!)).toEqual(parseIp(other));
+    }
+  });
+
+  it('should turn ranges inside the mapped block into IPv4 ranges', () => {
+    expect(unmapCidr(parseCidr('::ffff:10.0.0.0/104'))).toEqual(parseCidr('10.0.0.0/8'));
+    expect(unmapCidr(parseCidr('::ffff:10.1.2.3'))).toEqual(parseCidr('10.1.2.3/32'));
+    expect(unmapCidr(parseCidr('::ffff:0:0/96'))).toEqual(parseCidr('0.0.0.0/0'));
+    for (const other of ['::/0', '::ffff:0:0/95', '2001:db8::/32', '10.0.0.0/8']) {
+      expect(unmapCidr(parseCidr(other))).toEqual(parseCidr(other));
+    }
+  });
+
+  it('should format IPv4 addresses', () => {
+    for (const ip of ['0.0.0.0', '10.1.2.3', '255.255.255.255']) {
+      expect(formatIPv4(parseIp(ip)!)).toBe(ip);
+    }
   });
 });

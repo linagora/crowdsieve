@@ -22,6 +22,15 @@ To access the dashboard, run:
 Then open: http://localhost:{{ .Values.crowdsieve.service.dashboardPort }}
 
 {{- end }}
+{{- if and .Values.crowdsieve.dashboard.oidc.enabled (gt (int .Values.crowdsieve.replicaCount) 1) }}
+
+⚠️  WARNING: OIDC with {{ .Values.crowdsieve.replicaCount }} replicas
+
+Revoked sessions (back-channel logout, sign-out) are kept in the memory of each
+pod. Only the pod that received the logout rejects the session: the others
+accept a copy of its cookie until the access token expires. Use one replica if
+you rely on back-channel logout, or keep the access token lifetime short.
+{{- end }}
 {{- end }}
 
 {{- if .Values.crowdsec.enabled }}
@@ -31,7 +40,30 @@ Then open: http://localhost:{{ .Values.crowdsieve.service.dashboardPort }}
 CrowdSec LAPI is configured to send alerts to CrowdSieve at:
   {{ include "crowdsieve.internalUrl" . }}
 
-{{- if not (and .Values.capiCredentials.login .Values.capiCredentials.password) }}
+{{- if include "crowdsieve.capiCredentialsLegacyMount" . }}
+
+⚠️  WARNING: the CAPI credentials file is mounted from a ConfigMap (deprecated)
+
+{{- if not .Values.capiCredentials.existingSecret }}
+Anyone who can read ConfigMaps in this namespace can read the CAPI password.
+{{- end }}
+In crowdsec.lapi.extraVolumes, replace:
+   configMap:
+     name: {{ include "crowdsieve.capiCredentialsLegacyName" . }}
+with:
+   secret:
+     secretName: {{ .Values.capiCredentials.existingSecret | default (include "crowdsieve.capiCredentialsSecretName" .) }}
+{{- end }}
+
+{{- if .Values.capiCredentials.existingSecret }}
+{{- if not (include "crowdsieve.capiExistingSecretMounted" .) }}
+
+⚠️  WARNING: capiCredentials.existingSecret is not mounted by the LAPI!
+
+Add the Secret "{{ .Values.capiCredentials.existingSecret }}", which must have an
+online_api_credentials.yaml key, to crowdsec.lapi.extraVolumes (see the README).
+{{- end }}
+{{- else if not (and .Values.capiCredentials.login .Values.capiCredentials.password) }}
 
 ⚠️  WARNING: No CAPI credentials configured!
 

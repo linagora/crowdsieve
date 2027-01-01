@@ -1,6 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest';
 import { mkdirSync, writeFileSync, rmSync, existsSync } from 'fs';
 import { join } from 'path';
+import Fastify, { type FastifyInstance } from 'fastify';
 import {
   loadAnalyzersFromDirectory,
   parseAnalyzersGlobalConfig,
@@ -10,6 +11,13 @@ import {
   type Source,
 } from '../src/analyzers/config.js';
 import { analyze, isWhitelisted } from '../src/analyzers/detection.js';
+import { initializeAnalyzerEngine } from '../src/analyzers/index.js';
+import { pushDecisions, toDecisionValue } from '../src/analyzers/pusher.js';
+import { createAnalyzerStorage } from '../src/analyzers/storage.js';
+import { clearTokenCache } from '../src/auth/machineToken.js';
+import type { Config, LapiServer } from '../src/config/index.js';
+import { closeDatabase, getDatabaseContext, initializeDatabase } from '../src/db/index.js';
+import { createLogger } from '../src/logging.js';
 import type { LogEntry } from '../src/analyzers/sources/loki.js';
 
 const TEST_DIR = join(process.cwd(), 'tests', 'fixtures', 'analyzers.d');
@@ -444,9 +452,21 @@ describe('Whitelist and CIDR matching', () => {
       expect(isWhitelisted('::ffff:10.1.2.3', ['::ffff:10.0.0.0/104'])).toBe(true);
       expect(isWhitelisted('::ffff:a01:203', ['0:0:0:0:0:ffff:10.0.0.0/104'])).toBe(true);
       expect(isWhitelisted('::ffff:11.1.2.3', ['::ffff:10.0.0.0/104'])).toBe(false);
-      // An IPv4 address never matches the IPv4-mapped range, nor the reverse.
-      expect(isWhitelisted('10.1.2.3', ['::ffff:10.0.0.0/104'])).toBe(false);
-      expect(isWhitelisted('::ffff:10.1.2.3', ['10.0.0.0/8', '10.1.2.3'])).toBe(false);
+    });
+
+    it('should match IPv4 and IPv4-mapped spellings of the same address', () => {
+      const spellings = ['10.1.2.3', '::ffff:10.1.2.3', '::FFFF:a01:203', '0:0:0:0:0:ffff:a01:203'];
+      for (const ip of spellings) {
+        for (const entry of [...spellings, '10.0.0.0/8', '::ffff:10.0.0.0/104']) {
+          expect(isWhitelisted(ip, [entry]), `${ip} in ${entry}`).toBe(true);
+        }
+        for (const entry of ['11.0.0.0/8', '::ffff:11.0.0.0/104', '::10.1.2.3', 'fc00::/7']) {
+          expect(isWhitelisted(ip, [entry]), `${ip} in ${entry}`).toBe(false);
+        }
+      }
+      // A mapped address still matches a wide IPv6 range, as before.
+      expect(isWhitelisted('::ffff:10.1.2.3', ['::/0'])).toBe(true);
+      expect(isWhitelisted('::10.1.2.3', ['10.0.0.0/8'])).toBe(false);
     });
 
     it('should apply /0 to its own address family only', () => {
@@ -458,8 +478,25 @@ describe('Whitelist and CIDR matching', () => {
 
     it('should refuse group IPs that are not strictly valid', () => {
       const whitelist = ['10.0.0.0/8', '::/0'];
-      for (const ip of ['010.0.0.1', '10.0.0.1 ', ' 10.0.0.1', '2001:db8::0gg0', '10.0.0.1/8']) {
+      for (const ip of ['010.0.0.1', '10.0.0.1 ', ' 10.0.0.1', '2001:db8::0gg0', ' 10.0.0.1/8']) {
         expect(isWhitelisted(ip, whitelist)).toBe(false);
+      }
+    });
+
+    it('should whitelist a group range that overlaps an entry', () => {
+      const whitelist = ['10.0.0.0/8', '192.168.1.1', '2001:db8::/32'];
+      for (const group of [
+        '10.0.0.5/32',
+        '10.0.0.1/8',
+        '0.0.0.0/0',
+        '::ffff:10.0.0.5/128',
+        '192.168.0.0/16',
+        '2001:db8:1::/48',
+      ]) {
+        expect(isWhitelisted(group, whitelist), group).toBe(true);
+      }
+      for (const group of ['11.0.0.0/24', '192.168.2.0/24', '2001:db9::/48', '10.0.0.0/33']) {
+        expect(isWhitelisted(group, whitelist), group).toBe(false);
       }
     });
 
@@ -597,12 +634,8 @@ describe('Detection Logic', () => {
       // Groups are keyed by the raw value: the two spellings of 2001:db8::1
       // are two groups, both whitelisted.
       expect(result.totalGroups).toBe(7);
-      expect(result.whitelistedCount).toBe(4);
-      expect(result.alerts.map((a) => a.groupValue).sort()).toEqual([
-        '8.8.8.8',
-        '::ffff:10.0.0.3',
-        'not-an-ip',
-      ]);
+      expect(result.whitelistedCount).toBe(5);
+      expect(result.alerts.map((a) => a.groupValue).sort()).toEqual(['8.8.8.8', 'not-an-ip']);
     });
 
     it('should count total entries when distinct is not specified', () => {
@@ -749,5 +782,238 @@ describe('Detection Logic', () => {
       expect(result.alerts[0].groupValue).toBe('5.6.7.8'); // 4 distinct
       expect(result.alerts[1].groupValue).toBe('1.2.3.4'); // 2 distinct
     });
+  });
+});
+
+describe('toDecisionValue', () => {
+  it('writes IPv4-mapped addresses as IPv4 and keeps the other spellings', () => {
+    expect(toDecisionValue('ip', '203.0.113.7')).toBe('203.0.113.7');
+    expect(toDecisionValue('ip', '::ffff:203.0.113.7')).toBe('203.0.113.7');
+    expect(toDecisionValue('ip', '::FFFF:cb00:7107')).toBe('203.0.113.7');
+    expect(toDecisionValue('ip', '2001:DB8:0::1')).toBe('2001:DB8:0::1');
+    expect(toDecisionValue('ip', 'fe80::1%eth0')).toBe('fe80::1');
+  });
+
+  it('refuses what is not an address', () => {
+    for (const value of ['unknown', '', '010.0.0.1', ' 10.0.0.1', '10.0.0.1:25', '10.0.0.0/8']) {
+      expect(toDecisionValue('ip', value), value).toBeNull();
+    }
+  });
+
+  it('accepts addresses and CIDR ranges for the range scope', () => {
+    expect(toDecisionValue('range', '203.0.113.7')).toBe('203.0.113.7');
+    expect(toDecisionValue('range', '203.0.113.0/24')).toBe('203.0.113.0/24');
+    expect(toDecisionValue('range', '::ffff:203.0.113.0/120')).toBe('203.0.113.0/24');
+    expect(toDecisionValue('range', '2001:db8::/48')).toBe('2001:db8::/48');
+    for (const value of ['unknown', '10.0.0.0/33', '10.0.0.0/8/8', ' 10.0.0.0/8']) {
+      expect(toDecisionValue('range', value), value).toBeNull();
+    }
+  });
+});
+
+describe('toDecisionValue range width', () => {
+  it('refuses ranges wider than the replication limits', () => {
+    for (const value of ['0.0.0.0/0', '11.0.0.0/15', '::ffff:11.0.0.0/111', '::/0', '2001::/31']) {
+      expect(toDecisionValue('range', value), value).toBeNull();
+    }
+    expect(toDecisionValue('range', '11.1.0.0/16')).toBe('11.1.0.0/16');
+    expect(toDecisionValue('range', '2001:db8::/32')).toBe('2001:db8::/32');
+  });
+});
+
+describe('Analyzer runs', () => {
+  const API_KEY = 'test-api-key-analyzers';
+  const SECRET = 'typed-password-';
+  const lapi = {
+    name: 'lapi-analyzers',
+    url: 'http://lapi.test:8080',
+    api_key: 'key',
+    machine_id: 'machine',
+    password: 'secret',
+  } as LapiServer;
+  const analyzer = {
+    id: 'smtp',
+    name: 'SMTP',
+    enabled: true,
+    version: '1.0.0',
+    schedule: { interval: '1h', lookback: '1h' },
+    source: { ref: 'grafana', query: '{app="smtp"}', max_lines: 100 },
+    extraction: { format: 'json', fields: { source_ip: 'ip', username: 'user' } },
+    detection: { groupby: 'source_ip', distinct: 'username', threshold: 2, operator: '>=' },
+    decision: { type: 'ban', duration: '1h', scope: 'ip', scenario: 'test/smtp', reason: 'test' },
+    targets: ['all'],
+  } as AnalyzerConfig;
+  const config = {
+    proxy: { listen_port: 8080, capi_url: 'https://api.crowdsec.net', timeout_ms: 5000 },
+    lapi_servers: [lapi],
+    storage: { type: 'sqlite', path: ':memory:', retention_days: 30 },
+    analyzers: {
+      enabled: true,
+      whitelist: ['10.0.0.0/8'],
+      sources: {
+        grafana: {
+          type: 'loki',
+          grafana_url: 'http://grafana.test',
+          token: 't',
+          datasource_uid: 'u',
+        },
+      },
+    },
+  } as unknown as Config;
+
+  const logger = createLogger({ level: 'silent' });
+  let app: FastifyInstance;
+  let logIps: string[];
+  // Alert batches received by the mocked LAPI.
+  let pushed: Array<
+    Array<{ source: { value: string }; decisions: Array<{ scope: string; value: string }> }>
+  >;
+
+  beforeAll(async () => {
+    vi.stubEnv('DASHBOARD_API_KEY', API_KEY);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/ds/query')) {
+          const lines = logIps.flatMap((ip) =>
+            [1, 2, 3].map((n) => JSON.stringify({ ip, user: `${SECRET}${n}` }))
+          );
+          return Response.json({ results: { A: { frames: [{ data: { values: [[], [], lines] } }] } } });
+        }
+        if (url.endsWith('/v1/watchers/login')) {
+          return Response.json({ token: 'jwt', expire: '2099-01-01T00:00:00Z' });
+        }
+        const alerts = JSON.parse(String(init?.body));
+        pushed.push(alerts);
+        return Response.json(alerts.map((_: unknown, i: number) => String(i)));
+      })
+    );
+    await initializeDatabase(config, logger);
+
+    // The schedulers are not started: the runs are triggered by hand.
+    const engine = initializeAnalyzerEngine(config, logger, createAnalyzerStorage());
+    (engine as unknown as { analyzers: AnalyzerConfig[] }).analyzers = [analyzer];
+
+    app = Fastify({ logger: false });
+    app.decorate('config', config);
+    app.decorate('storage', {} as never);
+    app.decorate('proxyLogger', logger);
+    app.decorate('clientValidator', undefined);
+    app.decorate('replicationService', undefined);
+    await app.register(import('../src/proxy/routes/api.js'));
+    await app.ready();
+  });
+
+  afterAll(async () => {
+    await app?.close();
+    await closeDatabase();
+    clearTokenCache();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  beforeEach(() => {
+    logIps = ['203.0.113.7'];
+    pushed = [];
+    const { db, schema } = getDatabaseContext();
+    (db.delete(schema.analyzerResults) as unknown as { run(): void }).run();
+    (db.delete(schema.analyzerRuns) as unknown as { run(): void }).run();
+  });
+
+  const call = (method: 'GET' | 'POST', url: string) =>
+    app.inject({ method, url, headers: { 'X-API-Key': API_KEY } });
+
+  it('never stores nor returns the raw distinct values', async () => {
+    const run = await call('POST', '/api/analyzers/smtp/run');
+    expect(run.statusCode).toBe(200);
+    expect(run.json().result).toMatchObject({
+      analyzerId: 'smtp',
+      status: 'success',
+      logsFetched: 3,
+      decisionsPushed: 1,
+      results: [{ groupValue: '203.0.113.7', distinctCount: 3, totalCount: 3 }],
+      pushResults: [{ server: 'lapi-analyzers', success: true }],
+    });
+
+    const { db, schema } = getDatabaseContext();
+    const rows = (
+      db.select().from(schema.analyzerRuns) as unknown as { all(): Array<{ resultsJson: string }> }
+    ).all();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].resultsJson).toContain('203.0.113.7');
+    expect(rows[0].resultsJson).not.toContain(SECRET);
+
+    for (const url of ['/api/analyzers', '/api/analyzers/smtp', '/api/analyzers/smtp/runs']) {
+      const res = await call('GET', url);
+      expect(res.statusCode, url).toBe(200);
+      expect(res.body, url).toContain('203.0.113.7');
+      expect(res.body, url).not.toContain(SECRET);
+    }
+    expect(run.body).not.toContain(SECRET);
+  });
+
+  it('hides the distinct values of runs stored by older versions', async () => {
+    const { db, schema } = getDatabaseContext();
+    const insert = (resultsJson: string, startedAt: string) =>
+      (
+        db.insert(schema.analyzerRuns).values({
+          analyzerId: 'smtp',
+          startedAt,
+          status: 'success',
+          resultsJson,
+        }) as unknown as { run(): void }
+      ).run();
+    const kept = {
+      groupValue: '203.0.113.7',
+      distinctCount: 1,
+      totalCount: 4,
+      firstSeen: '2026-01-01T00:00:00Z',
+      lastSeen: '2026-01-01T01:00:00Z',
+    };
+    insert(JSON.stringify([{ ...kept, distinctValues: [`${SECRET}1`] }]), '2026-01-02T00:00:00Z');
+    insert('{"not":"an array"}', '2026-01-01T00:00:00Z');
+
+    const runs = await createAnalyzerStorage().getAnalyzerRuns('smtp');
+    expect(runs.map((r) => r.results)).toEqual([[kept], []]);
+
+    const res = await call('GET', '/api/analyzers/smtp/runs');
+    expect(res.statusCode).toBe(200);
+    expect(res.json().runs[0].results).toEqual([kept]);
+  });
+
+  it('pushes IPv4-mapped addresses as IPv4, and neither whitelisted nor invalid ones', async () => {
+    logIps = ['unknown', '::ffff:10.0.0.5', '::ffff:a00:6', '::ffff:198.51.100.9', '203.0.113.7'];
+    const run = await call('POST', '/api/analyzers/smtp/run');
+
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0].map((a) => a.source.value)).toEqual(['198.51.100.9', '203.0.113.7']);
+    expect(pushed[0].flatMap((a) => a.decisions.map((d) => d.value))).toEqual([
+      '198.51.100.9',
+      '203.0.113.7',
+    ]);
+    expect(run.json().result).toMatchObject({ alertsGenerated: 3, decisionsPushed: 2 });
+  });
+
+  it('sends nothing when no group value is valid', async () => {
+    const warn = vi.fn();
+    const log = { error: vi.fn(), warn, info: vi.fn(), debug: vi.fn() };
+    const { alerts } = analyze(
+      [{ raw: '', timestamp: '', fields: { source_ip: 'unknown', username: 'a' } }],
+      { ...analyzer.detection, threshold: 1 }
+    );
+    const results = await pushDecisions(
+      alerts,
+      analyzer.decision,
+      'smtp',
+      '1.0.0',
+      ['all'],
+      [lapi],
+      5000,
+      log
+    );
+    expect(results).toEqual([]);
+    expect(pushed).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ skipped: 1 }), expect.any(String));
   });
 });

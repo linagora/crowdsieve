@@ -1,11 +1,23 @@
 import { eq, desc } from 'drizzle-orm';
 import { getDatabaseContext } from '../db/index.js';
+import type { DetectionResult } from './detection.js';
 import type { AnalyzerRunResult } from './index.js';
 
 export interface AnalyzerStorage {
   storeAnalyzerRun(run: AnalyzerRunResult): Promise<number>;
   getAnalyzerRuns(analyzerId: string, limit?: number): Promise<AnalyzerRunResult[]>;
   getLatestRun(analyzerId: string): Promise<AnalyzerRunResult | null>;
+}
+
+/**
+ * Drop the raw distinct values that runs stored before 0.7.2 still hold.
+ */
+function redactResults(results: unknown): DetectionResult[] {
+  if (!Array.isArray(results)) return [];
+  for (const result of results) {
+    if (result && typeof result === 'object') delete result.distinctValues;
+  }
+  return results;
 }
 
 export function createAnalyzerStorage(): AnalyzerStorage {
@@ -85,11 +97,11 @@ export function createAnalyzerStorage(): AnalyzerStorage {
       }
 
       return rows.map((row) => {
-        let results = [];
+        let results: DetectionResult[] = [];
         let pushResults = [];
 
         try {
-          results = row.resultsJson ? JSON.parse(row.resultsJson) : [];
+          results = row.resultsJson ? redactResults(JSON.parse(row.resultsJson)) : [];
         } catch {
           // Corrupted JSON, return empty array
         }

@@ -6,6 +6,10 @@ proxy:
   timeout_ms: 30000
   # Set to false to disable forwarding to CAPI (test mode)
   forward_enabled: true
+  # Limits of the LAPI-facing side (defaults shown)
+  # lapi_rate_limit_max: 6000 # requests per minute and client IP, 0 = no limit
+  # max_passthrough_body_bytes: 1048576
+  # max_usage_metrics_body_bytes: 52428800 # after decompression
 
 storage:
   path: './data/crowdsieve.db'

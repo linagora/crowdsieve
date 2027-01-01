@@ -15,7 +15,7 @@ import {
 } from 'drizzle-orm';
 import net from 'net';
 import { cidrMatches, parseCidr, type ParsedCidr } from '../filters/cidr.js';
-import type { Alert } from '../models/alert.js';
+import type { Alert, Decision, Source } from '../models/alert.js';
 import type { FilterEngineResult } from '../filters/types.js';
 import { getDatabaseContext } from '../db/index.js';
 import type { GeoIPInfo } from '../models/alert.js';
@@ -84,6 +84,85 @@ export function sanitizeScenario<T>(value: T): T | string {
   // eslint-disable-next-line no-control-regex
   return value.replace(/[<>\u0000-\u001f\u007f]/g, '').slice(0, MAX_SCENARIO_LENGTH);
 }
+
+/**
+ * Coercion of the fields of a received alert to the type of their column.
+ *
+ * The signals schema accepts any content, and SQLite stores a value of the
+ * wrong type as it is: `GET /api/alerts` would then fail on it. Values of the
+ * wrong type are left out (the raw payload is kept in `raw_json`).
+ */
+function textOrUndefined(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  // PostgreSQL refuses NUL in text columns.
+  return typeof value === 'string' ? value.replaceAll('\0', '') : undefined;
+}
+
+/** Largest value of a PostgreSQL `integer` column. */
+const MAX_INT4 = 2_147_483_647;
+
+function intOrUndefined(value: unknown): number | undefined {
+  return Number.isInteger(value) && Math.abs(value as number) <= MAX_INT4
+    ? (value as number)
+    : undefined;
+}
+
+function numberOrUndefined(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function booleanOrUndefined(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+/** Hide badly typed values stored by versions that did not coerce them. */
+function repairAlertRow(row: SelectAlert): SelectAlert {
+  return {
+    ...row,
+    eventsCount: intOrUndefined(row.eventsCount) ?? null,
+    capacity: intOrUndefined(row.capacity) ?? null,
+    geoLatitude: numberOrUndefined(row.geoLatitude) ?? null,
+    geoLongitude: numberOrUndefined(row.geoLongitude) ?? null,
+  };
+}
+
+/** Same for the counters of a metrics row, where fractions were accepted. */
+function repairMetricRow(row: BouncerMetric): BouncerMetric {
+  const counter = (value: number | null) =>
+    typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : null;
+  return {
+    ...row,
+    activeDecisions: counter(row.activeDecisions),
+    processedItems: counter(row.processedItems),
+    droppedItems: counter(row.droppedItems),
+    bytesProcessed: counter(row.bytesProcessed),
+  };
+}
+
+/**
+ * Decisions stored per alert. The others are only kept in `raw_json`; they are
+ * still forwarded and replicated.
+ */
+export const MAX_STORED_DECISIONS_PER_ALERT = 1000;
+
+/** Metrics dated further ahead than this are removed by the daily cleanup. */
+const FUTURE_TOLERANCE_MS = 60 * 60 * 1000;
+
+/**
+ * Whether a write failed because of the data of a row or of a conflict with
+ * another transaction, rather than because the database is unavailable.
+ */
+function isRowError(err: unknown): boolean {
+  // drizzle may wrap the driver's error
+  const cause = (err as { cause?: unknown } | null)?.cause ?? err;
+  const code = (cause as { code?: unknown } | null)?.code;
+  if (typeof code !== 'string') return cause instanceof TypeError || cause instanceof RangeError;
+  // PostgreSQL classes: data, constraint, transaction rollback, limit exceeded
+  return /^(22|23|40|54)[0-9A-Z]{3}$|^SQLITE_(CONSTRAINT|MISMATCH|TOOBIG)/.test(code);
+}
+
+/** Rows per INSERT or ids per UPDATE, below the bind variable limits. */
+const WRITE_CHUNK = 500;
 
 /** Scenario string for unban audit rows recorded after a decision delete. */
 export const UNBAN_AUDIT_SCENARIO = 'crowdsieve/unban';
@@ -430,19 +509,23 @@ export interface AlertStorage {
 import { REPLICATION_ORIGIN } from '../replication/index.js';
 import { queryAuditLog, getAuditActors, type AuditLogQuery, type AuditLogPage } from './audit.js';
 
+/** Decisions of a received alert: the field may be anything, as may its items. */
+function decisionsOf(alert: Alert): Decision[] {
+  if (!Array.isArray(alert.decisions)) return [];
+  return alert.decisions.filter((d) => d !== null && typeof d === 'object');
+}
+
+function decisionOrigin(decision: Decision): string {
+  return typeof decision.origin === 'string' ? decision.origin.toLowerCase() : '';
+}
+
 /**
  * Check if an alert has decisions from crowdsieve-replication origin
  * These alerts should not be stored (they are duplicates)
  */
 function isReplicatedAlert(alert: Alert): boolean {
-  if (!alert.decisions || alert.decisions.length === 0) {
-    return false;
-  }
   const replicationOrigin = REPLICATION_ORIGIN.toLowerCase();
-  return alert.decisions.some((decision) => {
-    const origin = decision.origin?.toLowerCase() || '';
-    return origin.includes(replicationOrigin);
-  });
+  return decisionsOf(alert).some((d) => decisionOrigin(d).includes(replicationOrigin));
 }
 
 /**
@@ -450,13 +533,10 @@ function isReplicatedAlert(alert: Alert): boolean {
  * (non-crowdsieve origin decisions)
  */
 function hasReplicableDecisions(alert: Alert): boolean {
-  if (!alert.decisions || alert.decisions.length === 0) {
-    return false;
-  }
   const excludedOrigins = ['crowdsieve', 'crowdsieve-replication'];
-  return alert.decisions.some((decision) => {
-    const origin = decision.origin?.toLowerCase() || '';
-    return !excludedOrigins.some((excluded) => origin.includes(excluded.toLowerCase()));
+  return decisionsOf(alert).some((d) => {
+    const origin = decisionOrigin(d);
+    return !excludedOrigins.some((excluded) => origin.includes(excluded));
   });
 }
 
@@ -657,6 +737,14 @@ export function createStorage(): AlertStorage {
       const replicableIndices: number[] = [];
       const stored: StoredAlertSummary[] = [];
 
+      // Reads first, so that all the writes fit in one short transaction.
+      const pending: Array<{
+        values: typeof schema.alerts.$inferInsert;
+        summary: Omit<StoredAlertSummary, 'id'>;
+        decisions: Array<Record<string, unknown>>;
+      }> = [];
+      const batchUuids = new Set<string>();
+
       for (let i = 0; i < alerts.length; i++) {
         const alert = alerts[i];
         const detail = filterDetails[i];
@@ -667,11 +755,15 @@ export function createStorage(): AlertStorage {
         }
 
         // Skip duplicate alerts based on UUID (prevents re-storing the same alert)
-        if (alert.uuid) {
+        const uuid = textOrUndefined(alert.uuid) || undefined;
+        if (uuid) {
+          if (batchUuids.has(uuid)) continue;
+          batchUuids.add(uuid);
+
           const existingQuery = db
             .select({ id: schema.alerts.id })
             .from(schema.alerts)
-            .where(eq(schema.alerts.uuid, alert.uuid))
+            .where(eq(schema.alerts.uuid, uuid))
             .limit(1);
 
           const exists = isPostgres
@@ -684,8 +776,11 @@ export function createStorage(): AlertStorage {
           }
         }
 
+        const source: Partial<Source> =
+          alert.source && typeof alert.source === 'object' ? alert.source : {};
+
         // Validate IP before GeoIP lookup to avoid silent failures
-        const rawIpValue = alert.source.ip || alert.source.value || '';
+        const rawIpValue = textOrUndefined(source.ip) || textOrUndefined(source.value) || '';
         const ipToLookup = extractIpFromValue(rawIpValue);
         const geoip = net.isIP(ipToLookup) ? geoipLookup?.(ipToLookup) || null : null;
 
@@ -698,128 +793,168 @@ export function createStorage(): AlertStorage {
         let actorFromMeta = extractActorFromMeta(alert);
         if (actorFromMeta !== null && !(await isActorOfLocalManualBan(alert, actorFromMeta))) {
           options?.logger?.warn(
-            { scenario: alert.scenario, sourceValue: alert.source?.value },
+            { scenario: alert.scenario, sourceValue: source.value },
             'Ignoring actor meta that matches no manual ban issued by this instance'
           );
           actorFromMeta = null;
         }
 
         // Track alerts with replicable decisions (to be marked as replicated after successful replication)
-        const hasReplicable = hasReplicableDecisions(alert);
-        if (hasReplicable) {
+        if (hasReplicableDecisions(alert)) {
           replicableIndices.push(i);
         }
 
-        // Insert alert with error handling for unique constraint violations (race conditions)
-        let result: { id: number } | undefined;
-        try {
-          const insertQuery = db
-            .insert(schema.alerts)
-            .values({
-              uuid: alert.uuid,
-              machineId: alert.machine_id,
-              scenario: sanitizeScenario(alert.scenario),
-              scenarioHash: alert.scenario_hash,
-              scenarioVersion: alert.scenario_version,
-              message: alert.message,
-              eventsCount: alert.events_count,
-              capacity: alert.capacity,
-              leakspeed: alert.leakspeed,
-              startAt: alert.start_at,
-              stopAt: alert.stop_at,
-              createdAt: alert.created_at,
-              simulated: alert.simulated,
-              remediation: alert.remediation,
-              hasDecisions: (alert.decisions?.length || 0) > 0,
-              replicated: false, // Will be set to true after successful replication
-              sourceScope: alert.source.scope,
-              sourceValue: alert.source.value,
-              sourceIp: alert.source.ip,
-              sourceRange: alert.source.range,
-              sourceAsNumber: alert.source.as_number,
-              sourceAsName: alert.source.as_name,
-              sourceCn: alert.source.cn,
-              geoCountryCode: geoip?.countryCode || alert.source.cn,
-              geoCountryName: geoip?.countryName,
-              geoCity: geoip?.city,
-              geoRegion: geoip?.region,
-              geoLatitude: geoip?.latitude || alert.source.latitude,
-              geoLongitude: geoip?.longitude || alert.source.longitude,
-              geoTimezone: geoip?.timezone,
-              geoIsp: geoip?.isp,
-              geoOrg: geoip?.org,
-              filtered: detail.filtered,
-              filterReasons:
-                detail.matchedFilters.length > 0
-                  ? JSON.stringify(detail.matchedFilters.map((f) => f.reason).filter(Boolean))
-                  : null,
-              filterRules: matchedRuleNames(detail.matchedFilters),
-              actor: actorFromMeta,
-              rawJson: JSON.stringify(alert),
-            } as typeof schema.alerts.$inferInsert)
-            .returning({ id: schema.alerts.id });
+        const scenario = sanitizeScenario(textOrUndefined(alert.scenario) ?? '');
+        const sourceCn = textOrUndefined(source.cn);
+        const country = geoip?.countryCode || sourceCn;
+        const machineId = textOrUndefined(alert.machine_id);
 
-          // Handle SQLite vs PostgreSQL result format
-          if (isPostgres) {
-            const rows = await insertQuery;
-            result = rows[0];
-          } else {
-            result = (insertQuery as unknown as { get(): { id: number } | undefined }).get();
-          }
-        } catch (err) {
-          // Handle unique constraint violation (race condition on uuid)
-          // SQLite: SQLITE_CONSTRAINT_UNIQUE (code contains 'UNIQUE')
-          // PostgreSQL: error code '23505' (unique_violation)
-          const error = err as { code?: string; message?: string };
-          if (
-            error.code === '23505' ||
-            (error.message && error.message.includes('UNIQUE constraint failed'))
-          ) {
-            // Duplicate alert, skip
-            continue;
-          }
-          throw err;
+        const decisions = decisionsOf(alert);
+        if (decisions.length > MAX_STORED_DECISIONS_PER_ALERT) {
+          options?.logger?.warn(
+            { scenario, decisions: decisions.length, max: MAX_STORED_DECISIONS_PER_ALERT },
+            'Alert with too many decisions, only the first ones are stored'
+          );
         }
 
-        if (result) {
-          const storedScenario = sanitizeScenario(alert.scenario);
-          const storedCountry = geoip?.countryCode || alert.source?.cn;
-          stored.push({
+        pending.push({
+          values: {
+            uuid,
+            machineId,
+            scenario,
+            scenarioHash: textOrUndefined(alert.scenario_hash),
+            scenarioVersion: textOrUndefined(alert.scenario_version),
+            message: textOrUndefined(alert.message),
+            eventsCount: intOrUndefined(alert.events_count),
+            capacity: intOrUndefined(alert.capacity),
+            leakspeed: textOrUndefined(alert.leakspeed),
+            startAt: textOrUndefined(alert.start_at),
+            stopAt: textOrUndefined(alert.stop_at),
+            createdAt: textOrUndefined(alert.created_at),
+            simulated: booleanOrUndefined(alert.simulated),
+            remediation: booleanOrUndefined(alert.remediation),
+            hasDecisions: decisions.length > 0,
+            replicated: false, // Will be set to true after successful replication
+            sourceScope: textOrUndefined(source.scope),
+            sourceValue: textOrUndefined(source.value),
+            sourceIp: textOrUndefined(source.ip),
+            sourceRange: textOrUndefined(source.range),
+            sourceAsNumber: textOrUndefined(source.as_number),
+            sourceAsName: textOrUndefined(source.as_name),
+            sourceCn,
+            geoCountryCode: country,
+            geoCountryName: geoip?.countryName,
+            geoCity: geoip?.city,
+            geoRegion: geoip?.region,
+            geoLatitude: geoip?.latitude || numberOrUndefined(source.latitude),
+            geoLongitude: geoip?.longitude || numberOrUndefined(source.longitude),
+            geoTimezone: geoip?.timezone,
+            geoIsp: geoip?.isp,
+            geoOrg: geoip?.org,
+            filtered: detail.filtered,
+            filterReasons:
+              detail.matchedFilters.length > 0
+                ? JSON.stringify(detail.matchedFilters.map((f) => f.reason).filter(Boolean))
+                : null,
+            filterRules: matchedRuleNames(detail.matchedFilters),
+            actor: actorFromMeta,
+            rawJson: JSON.stringify(alert),
+          },
+          summary: {
             index: i,
-            id: result.id,
-            scenario: typeof storedScenario === 'string' ? storedScenario : null,
-            ip: typeof rawIpValue === 'string' && rawIpValue !== '' ? rawIpValue : null,
-            country:
-              typeof storedCountry === 'string' && storedCountry !== '' ? storedCountry : null,
-            machineId: typeof alert.machine_id === 'string' ? alert.machine_id : null,
+            scenario,
+            ip: rawIpValue || null,
+            country: country || null,
+            machineId: machineId ?? null,
             filtered: Boolean(detail.filtered),
-          });
+          },
+          decisions: decisions
+            .slice(0, MAX_STORED_DECISIONS_PER_ALERT)
+            .map((decision) => ({
+              uuid: textOrUndefined(decision.uuid),
+              origin: textOrUndefined(decision.origin),
+              type: textOrUndefined(decision.type),
+              scope: textOrUndefined(decision.scope),
+              value: textOrUndefined(decision.value),
+              duration: textOrUndefined(decision.duration),
+              scenario: sanitizeScenario(textOrUndefined(decision.scenario)),
+              simulated: booleanOrUndefined(decision.simulated),
+              until: textOrUndefined(decision.until),
+            }))
+            // NOT NULL columns
+            .filter((d) => d.type !== undefined && d.scope !== undefined && d.value !== undefined),
+        });
+      }
 
-          // Store decisions
-          if (alert.decisions && alert.decisions.length > 0) {
-            for (const decision of alert.decisions) {
-              const decisionInsert = db.insert(schema.decisions).values({
-                alertId: result.id,
-                uuid: decision.uuid,
-                origin: decision.origin,
-                type: decision.type,
-                scope: decision.scope,
-                value: decision.value,
-                duration: decision.duration,
-                scenario: sanitizeScenario(decision.scenario),
-                simulated: decision.simulated,
-                until: decision.until,
-              } as typeof schema.decisions.$inferInsert);
+      if (pending.length === 0) return { replicableIndices, stored };
 
-              if (isPostgres) {
-                await decisionInsert;
-              } else {
-                (decisionInsert as unknown as { run(): void }).run();
-              }
+      // One transaction for the whole batch: a commit per row is slow, and
+      // blocks the event loop on SQLite. An alert stored meanwhile by another
+      // request (same uuid) returns no row and is skipped.
+      const write = async (items: typeof pending): Promise<StoredAlertSummary[]> => {
+        const written: StoredAlertSummary[] = [];
+        const decisionRows: Array<Record<string, unknown>> = [];
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const insertAlert = (tx: any, item: (typeof pending)[number]) =>
+          tx
+            .insert(schema.alerts)
+            .values(item.values)
+            .onConflictDoNothing()
+            .returning({ id: schema.alerts.id });
+        const addWritten = (item: (typeof pending)[number], row: { id: number } | undefined) => {
+          if (!row) return;
+          written.push({ ...item.summary, id: row.id });
+          for (const decision of item.decisions)
+            decisionRows.push({ alertId: row.id, ...decision });
+        };
+
+        if (isPostgres) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          await db.transaction(async (tx: any) => {
+            for (const item of items) addWritten(item, (await insertAlert(tx, item))[0]);
+            for (let i = 0; i < decisionRows.length; i += WRITE_CHUNK) {
+              await tx.insert(schema.decisions).values(decisionRows.slice(i, i + WRITE_CHUNK));
             }
+          });
+        } else {
+          // better-sqlite3 transactions are synchronous
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          db.transaction((tx: any) => {
+            for (const item of items) addWritten(item, insertAlert(tx, item).get());
+            for (let i = 0; i < decisionRows.length; i += WRITE_CHUNK) {
+              tx.insert(schema.decisions)
+                .values(decisionRows.slice(i, i + WRITE_CHUNK))
+                .run();
+            }
+          });
+        }
+        return written;
+      };
+
+      // Same insertion order in every request: two batches holding the same
+      // uuids in another order would deadlock on PostgreSQL.
+      const uuidOf = (item: (typeof pending)[number]) => item.values.uuid ?? '';
+      pending.sort((a, b) => (uuidOf(a) < uuidOf(b) ? -1 : uuidOf(a) > uuidOf(b) ? 1 : 0));
+
+      try {
+        stored.push(...(await write(pending)));
+      } catch (err) {
+        if (!isRowError(err)) throw err;
+        // One alert must not lose the others: store them one by one.
+        for (const item of pending) {
+          try {
+            stored.push(...(await write([item])));
+          } catch (itemErr) {
+            options?.logger?.warn(
+              { err: itemErr, index: item.summary.index, scenario: item.summary.scenario },
+              'Failed to store an alert, skipping it'
+            );
+            // Database gone meanwhile: the next ones would fail too.
+            if (!isRowError(itemErr)) break;
           }
         }
       }
+      stored.sort((a, b) => a.index - b.index);
 
       return { replicableIndices, stored };
     },
@@ -828,11 +963,11 @@ export function createStorage(): AlertStorage {
       const { db, schema, isPostgres } = getDatabaseContext();
       const now = new Date().toISOString();
 
-      for (const id of alertIds) {
+      for (let i = 0; i < alertIds.length; i += WRITE_CHUNK) {
         const updateQuery = db
           .update(schema.alerts)
           .set({ forwardedToCapi: true, forwardedAt: now })
-          .where(eq(schema.alerts.id, id));
+          .where(inArray(schema.alerts.id, alertIds.slice(i, i + WRITE_CHUNK)));
 
         if (isPostgres) {
           await updateQuery;
@@ -845,11 +980,11 @@ export function createStorage(): AlertStorage {
     async markAlertsReplicated(alertIds) {
       const { db, schema, isPostgres } = getDatabaseContext();
 
-      for (const id of alertIds) {
+      for (let i = 0; i < alertIds.length; i += WRITE_CHUNK) {
         const updateQuery = db
           .update(schema.alerts)
           .set({ replicated: true })
-          .where(eq(schema.alerts.id, id));
+          .where(inArray(schema.alerts.id, alertIds.slice(i, i + WRITE_CHUNK)));
 
         if (isPostgres) {
           await updateQuery;
@@ -1042,7 +1177,7 @@ export function createStorage(): AlertStorage {
       if (isPostgres) {
         return (await finalQuery) as SelectAlert[];
       } else {
-        return (finalQuery as unknown as { all(): SelectAlert[] }).all();
+        return (finalQuery as unknown as { all(): SelectAlert[] }).all().map(repairAlertRow);
       }
     },
 
@@ -1055,7 +1190,7 @@ export function createStorage(): AlertStorage {
         return (rows[0] as SelectAlert) || null;
       } else {
         const result = (query as unknown as { get(): SelectAlert | undefined }).get();
-        return result || null;
+        return result ? repairAlertRow(result) : null;
       }
     },
 
@@ -1774,6 +1909,7 @@ export function createStorage(): AlertStorage {
     async saveBouncerMetrics(rows) {
       if (rows.length === 0) return;
       const { db, schema, isPostgres } = getDatabaseContext();
+      const now = Date.now();
 
       // Step 1: upsert the `bouncers` registry. We collapse the input to the
       // latest (by collectedAt) row per (lapi, bouncer, kind) so each bouncer
@@ -1797,7 +1933,8 @@ export function createStorage(): AlertStorage {
       for (const row of rows) {
         const key = `${row.lapiServerName}\x00${row.bouncerName}\x00${row.componentKind}`;
         const existing = bouncerByKey.get(key);
-        const collectedAt = row.collectedAt;
+        // A bouncer cannot have been seen in the future (sender's clock skew).
+        const collectedAt = Math.min(row.collectedAt, now);
         if (!existing) {
           bouncerByKey.set(key, {
             lapiServerName: row.lapiServerName,
@@ -1843,9 +1980,10 @@ export function createStorage(): AlertStorage {
               version: sql`excluded.version`,
               // Scalar two-arg max differs by dialect: SQLite spells it MAX(a, b),
               // PostgreSQL uses GREATEST(a, b) (its MAX() is aggregate-only).
+              // A future value, stored by an older version, is replaced.
               lastSeenAt: isPostgres
-                ? sql`GREATEST(excluded.last_seen_at, ${schema.bouncers.lastSeenAt})`
-                : sql`MAX(excluded.last_seen_at, ${schema.bouncers.lastSeenAt})`,
+                ? sql`CASE WHEN ${schema.bouncers.lastSeenAt} > ${now} THEN excluded.last_seen_at ELSE GREATEST(excluded.last_seen_at, ${schema.bouncers.lastSeenAt}) END`
+                : sql`CASE WHEN ${schema.bouncers.lastSeenAt} > ${now} THEN excluded.last_seen_at ELSE MAX(excluded.last_seen_at, ${schema.bouncers.lastSeenAt}) END`,
             },
           });
         if (isPostgres) {
@@ -1871,7 +2009,11 @@ export function createStorage(): AlertStorage {
           activeDecisions: r.activeDecisions ?? null,
           processedItems: r.processedItems ?? null,
           droppedItems: r.droppedItems ?? null,
-          bytesProcessed: r.bytesProcessed ?? null,
+          // int4 on PostgreSQL, where a larger value would fail the batch
+          bytesProcessed:
+            isPostgres && r.bytesProcessed != null
+              ? Math.min(r.bytesProcessed, MAX_INT4)
+              : (r.bytesProcessed ?? null),
           collectedAt: r.collectedAt,
           metricsJson: r.metricsJson,
         }));
@@ -1939,7 +2081,7 @@ export function createStorage(): AlertStorage {
       if (isPostgres) {
         return (await finalQuery) as BouncerMetric[];
       } else {
-        return (finalQuery as unknown as { all(): BouncerMetric[] }).all();
+        return (finalQuery as unknown as { all(): BouncerMetric[] }).all().map(repairMetricRow);
       }
     },
 
@@ -2017,10 +2159,31 @@ export function createStorage(): AlertStorage {
 
     async cleanupBouncerMetrics(retentionDays) {
       const { db, schema, isPostgres } = getDatabaseContext();
-      const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+      const now = Date.now();
+      const cutoff = now - retentionDays * 24 * 60 * 60 * 1000;
+
+      // Repair what older versions accepted: rows dated in the future, which
+      // would never expire, and the bouncers they keep "reporting".
+      const future = now + FUTURE_TOLERANCE_MS;
       const deleteQuery = db
         .delete(schema.bouncerMetrics)
-        .where(lte(schema.bouncerMetrics.collectedAt, cutoff));
+        .where(
+          or(
+            lte(schema.bouncerMetrics.collectedAt, cutoff),
+            gt(schema.bouncerMetrics.collectedAt, future)
+          )
+        );
+      const repairQuery = db
+        .update(schema.bouncers)
+        .set({
+          lastSeenAt: sql`COALESCE((SELECT MAX(m.collected_at) FROM bouncer_metrics m WHERE m.lapi_server_name = bouncers.lapi_server_name AND m.bouncer_name = bouncers.bouncer_name AND m.component_kind = bouncers.component_kind AND m.collected_at <= ${future}), ${cutoff})`,
+        })
+        .where(gt(schema.bouncers.lastSeenAt, future));
+      if (isPostgres) {
+        await repairQuery;
+      } else {
+        (repairQuery as unknown as { run(): void }).run();
+      }
 
       if (isPostgres) {
         const result = await deleteQuery;

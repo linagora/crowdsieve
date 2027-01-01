@@ -399,6 +399,62 @@ describe('Session Revocation', () => {
 
     expect(isSessionRevoked(undefined, 'user-123')).toBe(false);
   });
+
+  it('should revoke the sessions without sid of a revoked user', async () => {
+    const { revokeAllUserSessions, isSessionRevoked } = await import(
+      '../dashboard/lib/oidc/revocation.js'
+    );
+
+    revokeAllUserSessions('user-no-sid');
+
+    expect(isSessionRevoked(undefined, 'user-no-sid')).toBe(true);
+  });
+
+  it('should accept a session opened after the user was revoked', async () => {
+    const { revokeAllUserSessions, isSessionRevoked } = await import(
+      '../dashboard/lib/oidc/revocation.js'
+    );
+
+    revokeAllUserSessions('user-back');
+
+    expect(isSessionRevoked('s', 'user-back', { issuedAt: Date.now() - 1000 })).toBe(true);
+    expect(isSessionRevoked('s', 'user-back', { issuedAt: Date.now() + 1000 })).toBe(false);
+  });
+
+  it('should purge revocations after 14 days, not before', async () => {
+    const { revokeSession, revokeAllUserSessions, isSessionRevoked, cleanupRevocations } =
+      await import('../dashboard/lib/oidc/revocation.js');
+    const day = 24 * 60 * 60 * 1000;
+    vi.useFakeTimers();
+    try {
+      revokeSession('sid-old', 'user-sid-old');
+      revokeAllUserSessions('user-old');
+
+      vi.advanceTimersByTime(13 * day);
+      cleanupRevocations();
+      expect(isSessionRevoked('sid-old', 'user-sid-old')).toBe(true);
+      expect(isSessionRevoked(undefined, 'user-old')).toBe(true);
+
+      vi.advanceTimersByTime(2 * day);
+      cleanupRevocations();
+      expect(isSessionRevoked('sid-old', 'user-sid-old')).toBe(false);
+      expect(isSessionRevoked(undefined, 'user-old')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('should share revocations between two copies of the module', async () => {
+    // Next.js may bundle the module separately for routes and pages.
+    const first = await import('../dashboard/lib/oidc/revocation.js');
+    vi.resetModules();
+    const second = await import('../dashboard/lib/oidc/revocation.js');
+    expect(second).not.toBe(first);
+
+    first.revokeSession('sid-shared', 'user-shared');
+
+    expect(second.isSessionRevoked('sid-shared', 'user-shared')).toBe(true);
+  });
 });
 
 describe('Back-channel Logout Token Validation', () => {
