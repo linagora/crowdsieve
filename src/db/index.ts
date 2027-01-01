@@ -323,16 +323,28 @@ function runSQLiteMigrations(sqlite: Database.Database) {
   // contain duplicate rows from the previous parser, which would make the
   // unique index creation fail. Order matters: dedup MUST run before index
   // creation. The DELETE keeps the lowest id per group as the canonical row.
-  sqlite.exec(`
-    DELETE FROM bouncer_metrics
-    WHERE id NOT IN (
-      SELECT MIN(id) FROM bouncer_metrics
-      GROUP BY lapi_server_name, bouncer_name, component_kind, collected_at
-    );
+  // Both are skipped once the index exists: the dedup scans the whole table.
+  const hasUniqueIndex = sqlite
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'bouncer_metrics_unique'")
+    .get();
+  if (!hasUniqueIndex) {
+    sqlite.exec(`
+      DELETE FROM bouncer_metrics
+      WHERE id IN (
+        SELECT id FROM (
+          SELECT id, ROW_NUMBER() OVER (
+            PARTITION BY lapi_server_name, bouncer_name, component_kind, collected_at
+            ORDER BY id
+          ) AS position
+          FROM bouncer_metrics
+        )
+        WHERE position > 1
+      );
 
-    CREATE UNIQUE INDEX IF NOT EXISTS bouncer_metrics_unique
-      ON bouncer_metrics(lapi_server_name, bouncer_name, component_kind, collected_at);
-  `);
+      CREATE UNIQUE INDEX IF NOT EXISTS bouncer_metrics_unique
+        ON bouncer_metrics(lapi_server_name, bouncer_name, component_kind, collected_at);
+    `);
+  }
 }
 
 /**

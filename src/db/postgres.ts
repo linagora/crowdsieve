@@ -24,12 +24,16 @@ type PgPool = import('pg').Pool;
 let pool: PgPool | null = null;
 let db: PostgresDb | null = null;
 
+/** Longest wait for a lock during startup migrations */
+const MIGRATION_LOCK_TIMEOUT_MS = 10_000;
+
 /**
  * PostgreSQL error codes
  * @see https://www.postgresql.org/docs/current/errcodes-appendix.html
  */
 const PG_ERROR_CODES = {
   INSUFFICIENT_PRIVILEGE: '42501',
+  LOCK_NOT_AVAILABLE: '55P03',
   UNDEFINED_TABLE: '42P01',
   DUPLICATE_TABLE: '42P07',
 };
@@ -184,12 +188,15 @@ const POSTGRES_MIGRATIONS = `
  *
  * @param config - PostgreSQL connection configuration
  * @param logger - Logger instance for output
+ * @param options - `lockTimeoutMs`: longest wait for a lock during migrations
  * @returns Drizzle database instance
- * @throws Error if pg module not installed or insufficient permissions
+ * @throws Error if pg module not installed, insufficient permissions, or a
+ * migration could not get a lock in time
  */
 export async function initializePostgres(
   config: PostgresConfig,
-  logger: BaseLogger
+  logger: BaseLogger,
+  { lockTimeoutMs = MIGRATION_LOCK_TIMEOUT_MS }: { lockTimeoutMs?: number } = {}
 ): Promise<PostgresDb> {
   // Validate required configuration fields
   const missingFields: string[] = [];
@@ -237,12 +244,16 @@ export async function initializePostgres(
   }
 
   // Run migrations (create tables if not exist)
+  // They use a dedicated client so that lock_timeout applies to them only:
+  // failing and restarting beats queueing behind a lock forever.
+  const client = await pool.connect();
   try {
-    await pool.query(POSTGRES_MIGRATIONS);
+    await client.query(`SET lock_timeout = ${Math.trunc(lockTimeoutMs)}`);
+    await client.query(POSTGRES_MIGRATIONS);
     logger.info('PostgreSQL tables initialized successfully');
 
     // Migration: Add replicated column to alerts if it doesn't exist
-    await pool.query(`
+    await client.query(`
       DO $$
       BEGIN
         IF NOT EXISTS (
@@ -257,7 +268,7 @@ export async function initializePostgres(
     // Migration: Add local_audit column to alerts if it doesn't exist.
     // Flags locally-recorded audit-only rows (unban + manual ban audit) so they
     // are excluded from stats and never forwarded to CAPI.
-    await pool.query(`
+    await client.query(`
       DO $$
       BEGIN
         IF NOT EXISTS (
@@ -272,7 +283,7 @@ export async function initializePostgres(
     // Migration: Add actor column to alerts if it doesn't exist.
     // Stores the human user identifier (email/name/sub) for audit trails on
     // manual bans and unban events. Idempotent: safe to run on every startup.
-    await pool.query(`
+    await client.query(`
       DO $$
       BEGIN
         IF NOT EXISTS (
@@ -286,7 +297,7 @@ export async function initializePostgres(
 
     // Migration: Add filter_rules column (JSON array of the names of the
     // filter rules an alert matched). Older alerts keep NULL.
-    await pool.query(`
+    await client.query(`
       DO $$
       BEGIN
         IF NOT EXISTS (
@@ -299,7 +310,7 @@ export async function initializePostgres(
     `);
 
     // Migration: audit columns of manual ban / unban rows (audit log page).
-    await pool.query(`
+    await client.query(`
       ALTER TABLE alerts ADD COLUMN IF NOT EXISTS audit_server TEXT;
       ALTER TABLE alerts ADD COLUMN IF NOT EXISTS audit_type TEXT;
       ALTER TABLE alerts ADD COLUMN IF NOT EXISTS audit_duration TEXT;
@@ -308,7 +319,7 @@ export async function initializePostgres(
     // Migration: purge validation cache rows written by older versions (they
     // may cover clients CAPI never authenticated, see the SQLite migration).
     // Adding the marker column happens once, so the purge does too.
-    await pool.query(`
+    await client.query(`
       DO $$
       BEGIN
         IF NOT EXISTS (
@@ -321,11 +332,11 @@ export async function initializePostgres(
       END $$;
     `);
 
-    await pool.query(`CREATE INDEX IF NOT EXISTS idx_local_audit ON alerts(local_audit);`);
+    await client.query(`CREATE INDEX IF NOT EXISTS idx_local_audit ON alerts(local_audit);`);
 
     // Migration: Add unique partial index on uuid (only for non-null values)
     // This prevents duplicate alerts and improves lookup performance
-    await pool.query(`
+    await client.query(`
       CREATE UNIQUE INDEX IF NOT EXISTS idx_alerts_uuid
       ON alerts(uuid)
       WHERE uuid IS NOT NULL;
@@ -336,18 +347,34 @@ export async function initializePostgres(
     // path) may contain duplicate rows from the previous parser, which
     // would make the unique index creation fail. Order matters: dedup MUST
     // run before index creation. The DELETE keeps the lowest id per group
-    // as the canonical row.
-    await pool.query(`
-      DELETE FROM bouncer_metrics
-      WHERE id NOT IN (
-        SELECT MIN(id) FROM bouncer_metrics
-        GROUP BY lapi_server_name, bouncer_name, component_kind, collected_at
-      );
+    // as the canonical row. Both are skipped once the index exists: the
+    // dedup scans the whole table.
+    const { rowCount } = await client.query(`
+      SELECT 1 FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indexrelid
+      WHERE i.indrelid = 'bouncer_metrics'::regclass
+        AND c.relname = 'bouncer_metrics_unique';
     `);
-    await pool.query(`
-      CREATE UNIQUE INDEX IF NOT EXISTS bouncer_metrics_unique
-      ON bouncer_metrics(lapi_server_name, bouncer_name, component_kind, collected_at);
-    `);
+    if (!rowCount) {
+      // With stale statistics (table seen as empty) the planner may choose a
+      // nested loop, quadratic on a large table. SET LOCAL ends with this query.
+      await client.query(`
+        SET LOCAL enable_nestloop = off;
+        DELETE FROM bouncer_metrics AS m
+        USING (
+          SELECT id, ROW_NUMBER() OVER (
+            PARTITION BY lapi_server_name, bouncer_name, component_kind, collected_at
+            ORDER BY id
+          ) AS position
+          FROM bouncer_metrics
+        ) AS ranked
+        WHERE m.id = ranked.id AND ranked.position > 1;
+      `);
+      await client.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS bouncer_metrics_unique
+        ON bouncer_metrics(lapi_server_name, bouncer_name, component_kind, collected_at);
+      `);
+    }
   } catch (err) {
     if (isPermissionError(err)) {
       logger.error(
@@ -357,7 +384,22 @@ export async function initializePostgres(
       );
       throw new Error('PostgreSQL initialization failed: insufficient permissions', { cause: err });
     }
+    if ((err as { code?: string })?.code === PG_ERROR_CODES.LOCK_NOT_AVAILABLE) {
+      throw new Error(
+        `PostgreSQL initialization failed: a migration waited more than ${lockTimeoutMs} ms ` +
+          'for a lock held by another session (see pg_stat_activity and pg_locks)',
+        { cause: err }
+      );
+    }
     throw err;
+  } finally {
+    try {
+      await client.query('RESET lock_timeout');
+      client.release();
+    } catch (err) {
+      // Never hand a connection that may keep the timeout back to the pool
+      client.release(err as Error);
+    }
   }
 
   // Create Drizzle instance

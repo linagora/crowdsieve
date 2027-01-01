@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto';
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { initializeDatabase, closeDatabase, getDatabaseContext } from '../src/db/index.js';
 import { createStorage } from '../src/storage/index.js';
+import { initializePostgres, closePostgres } from '../src/db/postgres.js';
 import type { Alert } from '../src/models/alert.js';
 import type { Config } from '../src/config/index.js';
 import { eq } from 'drizzle-orm';
@@ -827,5 +828,110 @@ describePostgres('PostgreSQL Integration', () => {
 
       expect(await storage.getAuditActors()).toContain(actor);
     });
+  });
+
+  // Keep last: these tests close and reopen the shared database
+  describe('Startup migrations', () => {
+    const bouncerName = `dedup-${Date.now()}`;
+    const connect = async () => {
+      const { default: pg } = await import('pg');
+      const { host, port, database, user, password, ssl, ssl_reject_unauthorized } =
+        createTestConfig().storage.postgres!;
+      const client = new pg.Client({
+        host,
+        port,
+        database,
+        user,
+        password,
+        ssl: ssl ? { rejectUnauthorized: ssl_reject_unauthorized } : false,
+      });
+      await client.connect();
+      return client;
+    };
+    const restart = async () => {
+      await closeDatabase();
+      await initializeDatabase(createTestConfig(), logger);
+    };
+
+    it('removes duplicate metrics and creates the unique index when it is missing', async () => {
+      const client = await connect();
+      try {
+        await client.query('DROP INDEX bouncer_metrics_unique');
+        const { rows: inserted } = await client.query(
+          `INSERT INTO bouncer_metrics
+             (lapi_server_name, component_kind, bouncer_name, collected_at, metrics_json)
+           SELECT 'srv', 'remediation', $1::text, t, '[]'
+           FROM unnest(ARRAY[1, 2, 1, 1, 2, 3]) WITH ORDINALITY AS u(t, n)
+           ORDER BY n
+           RETURNING id`,
+          [bouncerName]
+        );
+
+        await restart();
+
+        const { rows } = await client.query(
+          'SELECT id FROM bouncer_metrics WHERE bouncer_name = $1 ORDER BY id',
+          [bouncerName]
+        );
+        expect(rows).toEqual([inserted[0], inserted[1], inserted[5]]);
+        const index = await client.query(`SELECT to_regclass('bouncer_metrics_unique') AS name`);
+        expect(index.rows[0].name).toBe('bouncer_metrics_unique');
+      } finally {
+        await client.query('DELETE FROM bouncer_metrics WHERE bouncer_name = $1', [bouncerName]);
+        await client.end();
+        await restart(); // restores the index if the test failed before
+      }
+    });
+
+    it('does not run the deduplication when the unique index exists', async () => {
+      const client = await connect();
+      try {
+        // A statement trigger fires even when the DELETE matches no row
+        await client.query(`
+          CREATE FUNCTION refuse_delete() RETURNS trigger LANGUAGE plpgsql
+          AS $$ BEGIN RAISE EXCEPTION 'dedup ran'; END $$;
+          CREATE TRIGGER refuse_delete BEFORE DELETE ON bouncer_metrics
+          FOR EACH STATEMENT EXECUTE FUNCTION refuse_delete();
+        `);
+
+        await expect(restart()).resolves.toBeUndefined();
+      } finally {
+        await client.query('DROP FUNCTION IF EXISTS refuse_delete() CASCADE');
+        await client.end();
+        await restart();
+      }
+    });
+
+    it('fails instead of waiting for a lock, without leaking lock_timeout', async ({
+      onTestFinished,
+    }) => {
+      const { default: pg } = await import('pg');
+      await closeDatabase();
+      const blocker = await connect();
+      onTestFinished(async () => {
+        await blocker.end(); // releases the lock
+        await closePostgres();
+        await initializeDatabase(createTestConfig(), logger);
+      });
+      const initial = (await blocker.query('SHOW lock_timeout')).rows[0];
+      await blocker.query('BEGIN; LOCK TABLE bouncer_metrics IN ACCESS EXCLUSIVE MODE');
+
+      const spy = vi.spyOn(pg.Pool.prototype, 'connect');
+      onTestFinished(() => spy.mockRestore());
+      await expect(
+        initializePostgres(createTestConfig().storage.postgres!, logger, { lockTimeoutMs: 200 })
+      ).rejects.toThrow(/waited more than 200 ms for a lock/);
+
+      const pool = spy.mock.contexts[0] as InstanceType<typeof pg.Pool>;
+      spy.mockRestore();
+      expect(pool.totalCount).toBeGreaterThan(0);
+      const clients = await Promise.all(
+        Array.from({ length: pool.totalCount }, () => pool.connect())
+      );
+      for (const client of clients) {
+        expect((await client.query('SHOW lock_timeout')).rows[0]).toEqual(initial);
+        client.release();
+      }
+    }, 10_000);
   });
 });
