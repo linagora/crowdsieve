@@ -42,6 +42,9 @@ services:
       # - AUTH_PROXY_SECRET=${AUTH_PROXY_SECRET}   # sent by the proxy in X-Auth-Proxy-Secret
       # No authentication, on purpose (access restricted by other means):
       # - AUTH_MODE=none
+      # Without authentication, only localhost, IP addresses and names without a
+      # dot are accepted as host name. List the other names of the dashboard:
+      # - DASHBOARD_ALLOWED_HOSTS=crowdsieve.lan,crowdsieve.example.com
     healthcheck:
       test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/health"]
       interval: 30s

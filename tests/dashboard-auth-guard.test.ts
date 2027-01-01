@@ -32,7 +32,8 @@ import { POST as analyzerRunPost } from '../dashboard/app/api/analyzers/[id]/run
 import { DELETE as decisionDelete } from '../dashboard/app/api/decisions/[id]/route.js';
 import { GET as loginGet } from '../dashboard/app/api/auth/login/route.js';
 import { GET as callbackGet } from '../dashboard/app/api/auth/callback/route.js';
-import { revokeSession } from '../dashboard/lib/oidc/revocation.js';
+import { GET as logoutGet } from '../dashboard/app/api/auth/logout/route.js';
+import { revokeAllUserSessions, revokeSession } from '../dashboard/lib/oidc/revocation.js';
 
 const originalEnv = { ...process.env };
 const SESSION_SECRET = 'guard-test-session-secret-0123456789abcdef';
@@ -181,6 +182,29 @@ describe('API route guard in OIDC mode', () => {
 
     expect(res.status).toBe(401);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects a session without sid after a logout of all the sessions of the user', async () => {
+    await setSessionCookie(liveSession({ sid: undefined, user: { sub: 'user-no-sid' } }));
+    revokeAllUserSessions('user-no-sid');
+    const res = await alertsGet(alertsRequest());
+
+    expect(res.status).toBe(401);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects a copy of the cookie after sign-out, but not another session', async () => {
+    const other = liveSession({ sid: 'sso-sid', id: 'local-2', issuedAt: Date.now() });
+    await setSessionCookie(liveSession({ sid: 'sso-sid', id: 'local-1', issuedAt: Date.now() }));
+    expect((await alertsGet(alertsRequest())).status).toBe(200);
+
+    // The cookie store is a mock: the cookie stays there, as a stolen copy would.
+    await logoutGet();
+    expect((await alertsGet(alertsRequest())).status).toBe(401);
+
+    // The provider may give the same sid again at the next sign-in.
+    await setSessionCookie(other);
+    expect((await alertsGet(alertsRequest())).status).toBe(200);
   });
 
   it('lets a valid session through and records the actor', async () => {

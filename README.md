@@ -314,6 +314,14 @@ The dashboard supports two authentication modes (selected via `AUTH_MODE` or aut
 
 When neither `AUTH_MODE` nor OIDC is configured, the dashboard runs **without authentication** and logs a warning at startup. If access is restricted by other means (loopback binding, VPN, authenticating proxy), set `AUTH_MODE=none` to make this choice explicit.
 
+Without authentication, the dashboard only answers requests for a known host name, so that a malicious web page cannot reach it through DNS rebinding. `localhost`, IP addresses, names without a dot (`http://crowdsieve:3000`) and the host of `NEXTAUTH_URL` are always accepted. If you open the dashboard by another name, or through a reverse proxy, list the names in `DASHBOARD_ALLOWED_HOSTS`; other requests get a 403:
+
+```bash
+DASHBOARD_ALLOWED_HOSTS=crowdsieve.lan,crowdsieve.example.com
+```
+
+A reverse proxy must keep the original `Host` or send it in `X-Forwarded-Host`, or reject unknown host names itself: otherwise the dashboard cannot see the name used by the browser.
+
 **OIDC mode** — the dashboard runs the OpenID Connect login flow itself:
 
 ```bash
@@ -594,7 +602,7 @@ How CAPI's answer to the validation request is interpreted:
 
 A fail-open result is remembered in memory only, for `CLIENT_VALIDATION_CACHE_TTL_ERROR` seconds, so that a CAPI outage does not cost a round-trip on every request. A client let through this way is never treated as authenticated: its alerts are stored and forwarded, but its decisions are not replicated to your LAPIs (see [Decision Replication](#decision-replication)).
 
-`fail_closed` stays `false` by default, for backward compatibility. Only a genuine CAPI outage (5xx, timeout) can fail open, a client cannot cause one with a malformed token, and a fail-open client cannot trigger replication. The remaining exposure is that, during an outage, alerts from a token that is not already cached are stored in the local dashboard without having been authenticated. Set `CLIENT_VALIDATION_FAIL_CLOSED=true` if that is not acceptable for you: already-validated (cached) clients keep working during an outage either way.
+`fail_closed` stays `false` by default, for backward compatibility. Only a genuine CAPI outage (5xx, timeout) can fail open, a client cannot cause one with a malformed token, and a fail-open client cannot trigger replication. The remaining exposure is that, during an outage, alerts from a token that is not already cached are stored in the local dashboard without having been authenticated. Set `CLIENT_VALIDATION_FAIL_CLOSED=true` if that is not acceptable for you: already-validated (cached) clients keep working during an outage either way, until their token expires.
 
 ## Log Analyzers
 

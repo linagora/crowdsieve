@@ -328,6 +328,7 @@ describe('middleware CSRF defence (GHSA-2q3x-9jxw-8c7h)', () => {
 
   it('accepts the public origin seen through a proxy (X-Forwarded-Host)', async () => {
     process.env.AUTH_MODE = 'none';
+    process.env.DASHBOARD_ALLOWED_HOSTS = 'crowdsieve.example.com';
     const res = await post(
       '/api/decisions/ban',
       { origin: 'https://crowdsieve.example.com', 'x-forwarded-host': 'crowdsieve.example.com' },
@@ -370,5 +371,108 @@ describe('middleware CSRF defence (GHSA-2q3x-9jxw-8c7h)', () => {
 
     expect(res.status).toBe(200);
     expect(res.headers.get('x-middleware-next')).toBe('1');
+  });
+});
+
+describe('middleware host check in "none" mode (DNS rebinding)', () => {
+  beforeEach(() => {
+    process.env.AUTH_MODE = 'none';
+    delete process.env.NEXTAUTH_URL;
+    delete process.env.DASHBOARD_ALLOWED_HOSTS;
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function statusFor(host: string, headers: Record<string, string> = {}): Promise<number> {
+    return (await runMiddleware('/api/alerts', undefined, { host, ...headers })).status;
+  }
+
+  it('rejects a same-origin write from a rebound domain', async () => {
+    const request = new NextRequest('http://evil.example:3000/api/decisions/ban', {
+      method: 'POST',
+      headers: {
+        host: 'evil.example:3000',
+        origin: 'http://evil.example:3000',
+        'sec-fetch-site': 'same-origin',
+        'content-type': 'application/json',
+      },
+      body: '{}',
+    });
+    const res = await middleware(request);
+
+    expect(res.status).toBe(403);
+    expect((await res.json()).error).toMatch(/DASHBOARD_ALLOWED_HOSTS/);
+  });
+
+  it('rejects reads and pages too, and logs the host', async () => {
+    expect(await statusFor('evil.example:3000')).toBe(403);
+
+    const page = await runMiddleware('/alerts', undefined, { host: 'evil-page.example' });
+    expect(page.status).toBe(403);
+    expect(await page.text()).toMatch(/DASHBOARD_ALLOWED_HOSTS/);
+    expect(vi.mocked(console.warn).mock.calls.join()).toMatch(/evil-page\.example/);
+  });
+
+  it('accepts localhost, IP addresses and names without a dot', async () => {
+    for (const host of [
+      'localhost:3000',
+      'LOCALHOST',
+      'crowdsieve.localhost',
+      '127.0.0.1:3000',
+      '192.168.1.10:8443',
+      '[::1]:3000',
+      '[fd00::1]',
+      'crowdsieve:3000',
+    ]) {
+      expect(await statusFor(host), host).toBe(200);
+    }
+  });
+
+  it('rejects names that only look like accepted ones', async () => {
+    for (const host of [
+      'localhost.evil.example',
+      '127.0.0.1.evil.example',
+      'evil.example.',
+      'evil.example@127.0.0.1',
+    ]) {
+      expect(await statusFor(host), host).toBe(403);
+    }
+  });
+
+  it('accepts the hosts of NEXTAUTH_URL and DASHBOARD_ALLOWED_HOSTS', async () => {
+    process.env.NEXTAUTH_URL = 'https://public.example.com/';
+    process.env.DASHBOARD_ALLOWED_HOSTS = 'a.example.com:8443, https://b.example.com, *.lan.example';
+
+    for (const host of ['public.example.com', 'a.example.com', 'B.example.com:80', 'x.lan.example']) {
+      expect(await statusFor(host), host).toBe(200);
+    }
+    for (const host of ['c.example.com', 'lan.example', 'evillan.example']) {
+      expect(await statusFor(host), host).toBe(403);
+    }
+
+    process.env.DASHBOARD_ALLOWED_HOSTS = '*';
+    expect(await statusFor('any.example')).toBe(200);
+  });
+
+  it('checks every X-Forwarded-Host entry when a proxy rewrites Host', async () => {
+    process.env.DASHBOARD_ALLOWED_HOSTS = 'dash.example.com';
+
+    expect(await statusFor('crowdsieve:3000', { 'x-forwarded-host': 'dash.example.com' })).toBe(200);
+    expect(await statusFor('crowdsieve:3000', { 'x-forwarded-host': 'evil.example' })).toBe(403);
+    // Apache appends to a header sent by the page.
+    expect(
+      await statusFor('crowdsieve:3000', { 'x-forwarded-host': 'localhost, evil.example' })
+    ).toBe(403);
+  });
+
+  it('does not apply to the other modes', async () => {
+    process.env.AUTH_MODE = 'oidc';
+    const res = await runMiddleware('/api/alerts', await liveSessionCookie(), {
+      host: 'any.example',
+    });
+    expect(res.status).toBe(200);
   });
 });

@@ -9,7 +9,8 @@ import { isSafeRedirect } from '@/lib/oidc/validation';
  * Edge-compatible modules in `lib/auth/`.
  *
  * Three modes are supported (selected via AUTH_MODE or auto-detected):
- *   - 'none'    : allow everything.
+ *   - 'none'    : allow everything, but only for the host names accepted by
+ *                 lib/auth/host.ts (DNS rebinding).
  *   - 'oidc'    : unseal the iron-session cookie and require a signed-in,
  *                 unexpired session; otherwise redirect pages to /login and
  *                 answer 401 to API calls.
@@ -26,6 +27,7 @@ import { isSafeRedirect } from '@/lib/oidc/validation';
 
 import { getAuthMode } from '@/lib/auth/mode';
 import { isCrossOriginWrite } from '@/lib/auth/csrf';
+import { findUntrustedHost, logUntrustedHost, UNTRUSTED_HOST_ERROR } from '@/lib/auth/host';
 import { checkTrustedUpstream } from '@/lib/auth/trust';
 import { parseAuthHeaders } from '@/lib/auth/headers';
 import { isLiveSession, SESSION_COOKIE_NAME, unsealSessionCookie } from '@/lib/oidc/session-cookie';
@@ -60,8 +62,20 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
 
   const mode = getAuthMode();
 
-  // 'none': no auth — allow everything else (current behavior pre-headers-mode).
+  // 'none': no auth — allow everything else, reads included, unless the
+  // request targets a host name that may have been rebound.
   if (mode === 'none') {
+    const untrustedHost = findUntrustedHost(request.headers);
+    if (untrustedHost !== null) {
+      logUntrustedHost(untrustedHost);
+      if (isApiPath(request.nextUrl.pathname)) {
+        return NextResponse.json({ error: UNTRUSTED_HOST_ERROR }, { status: 403 });
+      }
+      return new NextResponse(UNTRUSTED_HOST_ERROR, {
+        status: 403,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
     return NextResponse.next();
   }
 

@@ -67,6 +67,7 @@ describe('checkAuthConfiguration: headers mode (GHSA-rjx9-mrqq-772w)', () => {
     await runChecks();
 
     expect(warnings()).toMatch(/without AUTH_PROXY_SECRET/);
+    expect(warnings()).toMatch(/DNS rebinding/);
   });
 
   it('warns that TRUSTED_PROXY_IPS alone is not a protection', async () => {
