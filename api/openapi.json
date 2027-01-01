@@ -3,7 +3,7 @@
   "info": {
     "title": "CrowdSieve API",
     "description": "CrowdSec CAPI filtering proxy — internal management API + signals passthrough.",
-    "version": "0.7.1"
+    "version": "0.7.2"
   },
   "components": {
     "securitySchemes": {
@@ -4000,7 +4000,31 @@
                           },
                           "lastRun": {
                             "type": "object",
-                            "properties": {},
+                            "properties": {
+                              "results": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "properties": {
+                                    "groupValue": {
+                                      "type": "string"
+                                    },
+                                    "distinctCount": {
+                                      "type": "integer"
+                                    },
+                                    "totalCount": {
+                                      "type": "integer"
+                                    },
+                                    "firstSeen": {
+                                      "type": "string"
+                                    },
+                                    "lastSeen": {
+                                      "type": "string"
+                                    }
+                                  }
+                                }
+                              }
+                            },
                             "additionalProperties": true
                           },
                           "nextRun": {
@@ -4110,7 +4134,31 @@
                         },
                         "lastRun": {
                           "type": "object",
-                          "properties": {},
+                          "properties": {
+                            "results": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "properties": {
+                                  "groupValue": {
+                                    "type": "string"
+                                  },
+                                  "distinctCount": {
+                                    "type": "integer"
+                                  },
+                                  "totalCount": {
+                                    "type": "integer"
+                                  },
+                                  "firstSeen": {
+                                    "type": "string"
+                                  },
+                                  "lastSeen": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            }
+                          },
                           "additionalProperties": true
                         },
                         "nextRun": {
@@ -4227,7 +4275,31 @@
                       "type": "array",
                       "items": {
                         "type": "object",
-                        "properties": {},
+                        "properties": {
+                          "results": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "groupValue": {
+                                  "type": "string"
+                                },
+                                "distinctCount": {
+                                  "type": "integer"
+                                },
+                                "totalCount": {
+                                  "type": "integer"
+                                },
+                                "firstSeen": {
+                                  "type": "string"
+                                },
+                                "lastSeen": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        },
                         "additionalProperties": true
                       }
                     }
@@ -4697,7 +4769,31 @@
                     },
                     "result": {
                       "type": "object",
-                      "properties": {},
+                      "properties": {
+                        "results": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "groupValue": {
+                                "type": "string"
+                              },
+                              "distinctCount": {
+                                "type": "integer"
+                              },
+                              "totalCount": {
+                                "type": "integer"
+                              },
+                              "firstSeen": {
+                                "type": "string"
+                              },
+                              "lastSeen": {
+                                "type": "string"
+                              }
+                            }
+                          }
+                        }
+                      },
                       "additionalProperties": true
                     }
                   }
