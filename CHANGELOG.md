@@ -5,6 +5,13 @@ All notable changes to CrowdSieve will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.3] - 2027-01-01
+
+### Fixed
+
+- Docker images: the release build reused a cached layer, so the 0.7.2 images kept the Alpine packages of 0.7.1. The final stage is now always rebuilt, which updates apk-tools, busybox, libcrypto3, libssl3, musl, ssl_client and zlib (#149).
+- Helm: the chart no longer creates the Secret `<fullname>-online-api-credentials` when no CAPI credentials are set. In 0.7.2 it conflicted with a Secret of the same name managed outside the chart, for example by External Secrets. A LAPI that mounts this Secret now needs `capiCredentials.login` and `password`, or `existingSecret`.
+
 ## [0.7.2] - 2027-01-01
 
 ### Upgrade notes
@@ -17,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Update dependencies; `glob` is forced to a version without GHSA-ph72-6qx5-m2gq and GHSA-w4g8-mp59-hhc3. The Docker image is rebuilt with the current Alpine packages (#149).
+- Update dependencies; `glob` is forced to a version without GHSA-ph72-6qx5-m2gq and GHSA-w4g8-mp59-hhc3.
 - Analyzer runs no longer contain the distinct values behind a detection, only their count.
 
 ### Fixed
