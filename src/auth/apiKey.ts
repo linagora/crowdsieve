@@ -1,11 +1,12 @@
-import { createHash, timingSafeEqual } from 'crypto';
+import { timingSafeEqual } from 'crypto';
 
 /**
- * Compare a received API key with the expected one in constant time. Digests
- * are compared, so the length of the key does not leak either.
+ * Compare a received API key with the expected one in constant time. Lengths
+ * are compared in bytes: timingSafeEqual throws when they differ.
  */
 export function apiKeyMatches(given: unknown, expected: string): boolean {
   if (typeof given !== 'string') return false;
-  const digest = (value: string) => createHash('sha256').update(value).digest();
-  return timingSafeEqual(digest(given), digest(expected));
+  const givenBytes = Buffer.from(given);
+  const expectedBytes = Buffer.from(expected);
+  return givenBytes.length === expectedBytes.length && timingSafeEqual(givenBytes, expectedBytes);
 }
