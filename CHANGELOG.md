@@ -5,6 +5,52 @@ All notable changes to CrowdSieve will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] - 2027-01-01
+
+### Upgrade notes
+
+- **Dashboard without authentication**: in `none` mode the dashboard now answers 403 when it is opened by a host name it does not know. `localhost`, IP addresses, names without a dot and the host of `NEXTAUTH_URL` are accepted, and the Helm chart adds its ingress hosts. List any other name (reverse proxy, `.lan` name, ingress managed outside the chart) in the new `DASHBOARD_ALLOWED_HOSTS` (Helm: `crowdsieve.dashboard.allowedHosts`).
+- **Helm, CAPI credentials**: the chart now renders them in a Secret. Values that still mount the old ConfigMap keep working but stay exposed: change that volume to `secret:` with `secretName: <fullname>-online-api-credentials` (see the chart README) and renew the password, which also remains in the Helm release history. `existingSecret` must now hold the whole `online_api_credentials.yaml`; `loginKey` and `passwordKey`, which were never used, are removed.
+- **LAPI-facing limits**: 6000 requests per minute and source address (`LAPI_RATE_LIMIT_MAX`, 0 to disable; LAPIs behind one NAT or reverse proxy share it), 1 MiB per forwarded body (`PROXY_MAX_PASSTHROUGH_BODY_BYTES`) and 50 MiB per decompressed usage-metrics body (`PROXY_MAX_USAGE_METRICS_BODY_BYTES`).
+- **Client validation** is still disabled by default: anyone who can reach the proxy port can then store alerts and metrics. Restrict the port to your LAPIs or set `CLIENT_VALIDATION_ENABLED=true`. A warning is now logged at startup.
+- **CAPI status**: with client validation disabled, a LAPI whose own credentials are refused by CAPI is logged but no longer turns the forwarding status to "failing".
+
+### Changed
+
+- Update dependencies; `glob` is forced to a version without GHSA-ph72-6qx5-m2gq and GHSA-w4g8-mp59-hhc3. The Docker image is rebuilt with the current Alpine packages (#149).
+- Analyzer runs no longer contain the distinct values behind a detection, only their count.
+
+### Fixed
+
+- Dashboard API: an API key with non-ASCII characters is answered 401 instead of 500.
+- OIDC: after a back-channel logout of all the sessions of a user, that user can sign in again.
+- Signals and usage-metrics: the dashboard API key and actor headers are no longer forwarded to CAPI.
+
+### Security
+
+- GHSA-92mv-7p6q-rxq6: a crafted bouncer name in usage metrics could block the proxy for minutes.
+- GHSA-529j-4jjx-cc7c: the CAPI passthrough read request bodies without any size limit.
+- GHSA-v5rh-g8j5-c74c: large compressed usage-metrics bodies could exhaust the proxy; authentication is checked before the body is read and concurrent bodies are bounded.
+- GHSA-g7jf-w54p-5wm7: paths such as `/v2/./signals` reached CAPI without going through the filters.
+- GHSA-f3fc-7v83-qv8p: an alert with fields of the wrong type made the alert list fail for every user (SQLite).
+- GHSA-w4rg-frp4-fgp4: in `none` mode, a web page could reach a dashboard bound to loopback through DNS rebinding.
+- GHSA-v769-f856-vw2m: a back-channel logout of all the sessions of a user missed those without `sid`, and copies of the cookie survived a local sign-out.
+- GHSA-2p46-884x-h39g: the dashboard API key was not compared in constant time by the rate limiter.
+- GHSA-mjp4-gphx-5cmg: a validated CAPI token stayed trusted after its expiry.
+- GHSA-f76g-37pp-8mvh: the Helm chart wrote the CAPI machine password to a ConfigMap.
+- GHSA-92q4-q6v8-hggw: analyzer runs kept the raw distinct values and returned them to every dashboard user.
+- GHSA-4hgc-9528-658m: decisions are stored in one transaction per batch, with at most 1000 stored per alert.
+- GHSA-j7c5-vm96-gx6x: merging the decisions of several LAPIs took quadratic time.
+- GHSA-vq7m-vcp7-m25x: usage metrics dated in the future kept a bouncer "reporting" forever.
+- GHSA-287g-whxf-mwgr: analyzers pushed unparsed log values as decisions, and their whitelist missed IPv4-mapped addresses.
+- GHSA-7344-q8j7-x844 (partial): requests from senders that CAPI did not validate no longer change the CAPI status. Ingestion stays open while client validation is disabled.
+
+### Known limitations
+
+- The memory budget for usage-metrics bodies is shared by all clients: stalled uploads can make this route answer 503 for about 30 seconds at a time. Restrict the proxy port to your LAPIs.
+- GHSA-v4r5-w46m-47r2: back-channel logouts are kept in the memory of one process. With several replicas, the others accept the session until its token expires. The documentation and the Helm notes now say so.
+- In headers mode without `AUTH_PROXY_SECRET`, a web page can still reach the dashboard through DNS rebinding and send `Auth-*` headers itself, if the browser can reach the dashboard without the proxy. Set `AUTH_PROXY_SECRET`. Host names are only checked in `none` mode.
+
 ## [0.7.1] - 2026-11-28
 
 ### Changed
