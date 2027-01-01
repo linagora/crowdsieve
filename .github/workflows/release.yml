@@ -76,6 +76,8 @@ jobs:
             ${{ env.REGISTRY_DOCKER }}/yadd/crowdsieve:${{ steps.version.outputs.version }}-amd64
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
+          # Always run apk upgrade: a cached layer would keep outdated packages
+          no-cache-filters: runner
           cache-to: type=gha,mode=max
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
@@ -122,6 +124,8 @@ jobs:
             ${{ env.REGISTRY_GHCR }}/linagora/crowdsieve:${{ needs.docker-amd64.outputs.version }}-arm64
             ${{ env.REGISTRY_DOCKER }}/yadd/crowdsieve:${{ needs.docker-amd64.outputs.version }}-arm64
           cache-from: type=gha
+          # Always run apk upgrade: a cached layer would keep outdated packages
+          no-cache-filters: runner
           cache-to: type=gha,mode=max
           build-args: |
             VERSION=${{ needs.docker-amd64.outputs.version }}
