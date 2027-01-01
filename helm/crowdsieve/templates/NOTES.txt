@@ -79,6 +79,10 @@ To configure CrowdSec -> CrowdSieve authentication:
 3. Upgrade the release:
    helm upgrade {{ .Release.Name }} ./crowdsieve -f values.yaml
 
+If the credentials are in a Secret you manage, set capiCredentials.existingSecret.
+Without credentials, the chart does not create the Secret
+{{ include "crowdsieve.capiCredentialsSecretName" . }}: a LAPI that mounts it cannot start.
+
 {{- end }}
 {{- end }}
 

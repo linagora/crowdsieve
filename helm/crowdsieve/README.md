@@ -112,7 +112,7 @@ cscli capi register
 cat /etc/crowdsec/online_api_credentials.yaml
 ```
 
-The chart stores them in the Secret `<fullname>-online-api-credentials`.
+The chart stores them in the Secret `<fullname>-online-api-credentials`, created only when both are set. If you manage a Secret of that name yourself (External Secrets, Sealed Secrets...), leave them empty and set `existingSecret`.
 
 > **Upgrading from 0.7.1 or older:** the credentials were in the ConfigMap `<fullname>-capi-credentials`. Values that still mount it (`configMap:` with `name:`) keep working, but the password then stays readable in that ConfigMap: change the volume to `secret:` with the new `secretName:` as above. The password also remains in the Helm release history and in old backups; renew it if people who should not know it could read them.
 

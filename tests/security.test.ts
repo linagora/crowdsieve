@@ -449,6 +449,15 @@ describe.skipIf(!hasHelm)('Helm chart: CAPI credentials', () => {
     );
   });
 
+  it('creates no Secret without credentials', () => {
+    const manifests = render(
+      `${VOLUME}.name=online-api-credentials`,
+      `${VOLUME}.secret.secretName=${SECRET}`
+    );
+
+    expect(manifests.has(`Secret/${SECRET}`)).toBe(false);
+  });
+
   it('mounts existingSecret and renders no credentials', () => {
     const manifests = render(
       ...CREDENTIALS,
