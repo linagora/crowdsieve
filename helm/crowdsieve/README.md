@@ -74,9 +74,9 @@ helm install crowdsieve ./helm/crowdsieve \
 
 The CrowdSec LAPI needs to be configured to send alerts to CrowdSieve instead of the official CAPI. This is done by mounting a custom `online_api_credentials.yaml` file.
 
-**Step 1:** Determine your release name (e.g., `crowdsieve`)
+**Step 1:** Determine the prefix of the resource names, called `<fullname>` below. It is the release name when that name contains `crowdsieve`, otherwise `<release-name>-crowdsieve`; `fullnameOverride` replaces it. The commands of this page use the release name `crowdsieve`, so the prefix is `crowdsieve`. The examples with `my-release` use the prefix `my-release-crowdsieve`.
 
-**Step 2:** Update your values to include the correct ConfigMap name:
+**Step 2:** Update your values to include the correct Secret name:
 
 ```yaml
 crowdsec:
@@ -89,9 +89,9 @@ crowdsec:
 
     extraVolumes:
       - name: online-api-credentials
-        configMap:
-          # Pattern: <release-name>-crowdsieve-capi-credentials
-          name: crowdsieve-crowdsieve-capi-credentials
+        secret:
+          # Pattern: <fullname>-online-api-credentials
+          secretName: crowdsieve-online-api-credentials
 ```
 
 **Step 3:** Configure CAPI credentials:
@@ -112,6 +112,38 @@ cscli capi register
 cat /etc/crowdsec/online_api_credentials.yaml
 ```
 
+The chart stores them in the Secret `<fullname>-online-api-credentials`.
+
+> **Upgrading from 0.7.1 or older:** the credentials were in the ConfigMap `<fullname>-capi-credentials`. Values that still mount it (`configMap:` with `name:`) keep working, but the password then stays readable in that ConfigMap: change the volume to `secret:` with the new `secretName:` as above. The password also remains in the Helm release history and in old backups; renew it if people who should not know it could read them.
+
+#### Using an existing secret for the CAPI credentials
+
+The Secret must contain the whole file, with the URL of the CrowdSieve service, under the `online_api_credentials.yaml` key:
+
+```bash
+cat > online_api_credentials.yaml <<'EOF'
+url: http://crowdsieve:8080/
+login: your-machine-id
+password: your-machine-password
+EOF
+kubectl create secret generic my-capi-credentials -n security \
+  --from-file=online_api_credentials.yaml
+```
+
+Reference it and mount it in the LAPI (with the `extraVolumeMounts` of step 2):
+
+```yaml
+capiCredentials:
+  existingSecret: my-capi-credentials
+
+crowdsec:
+  lapi:
+    extraVolumes:
+      - name: online-api-credentials
+        secret:
+          secretName: my-capi-credentials
+```
+
 ### Key Values
 
 | Parameter                                           | Description                                           | Default                    |
@@ -122,6 +154,7 @@ cat /etc/crowdsec/online_api_credentials.yaml
 | `crowdsieve.proxy.forwardEnabled`                   | Forward alerts to CAPI                                | `true`                     |
 | `crowdsieve.dashboard.port`                         | Dashboard port                                        | `3000`                     |
 | `crowdsieve.dashboard.apiKey`                       | API key for dashboard auth                            | `""`                       |
+| `crowdsieve.dashboard.allowedHosts`                 | Extra host names accepted without authentication      | `[]`                       |
 | `crowdsieve.dashboard.auth.operatorGroups`          | Groups that may write, others read-only               | `""` (everyone writes)     |
 | `crowdsieve.dashboard.auth.headers.groupsHeader`    | Headers mode: header with the user's groups           | `X-Forwarded-Groups`       |
 | `crowdsieve.dashboard.oidc.enabled`                 | Enable OIDC authentication                            | `false`                    |
@@ -177,6 +210,7 @@ cat /etc/crowdsec/online_api_credentials.yaml
 | `crowdsec.lapi.credentials.passwordKey`             | Password key in existing secret                       | `password`                 |
 | `capiCredentials.login`                             | CrowdSec machine ID                                   | `""`                       |
 | `capiCredentials.password`                          | CrowdSec password                                     | `""`                       |
+| `capiCredentials.existingSecret`                    | Secret with an `online_api_credentials.yaml` key      | `""`                       |
 
 ### Filter Configuration
 
@@ -217,7 +251,7 @@ By default, CrowdSieve uses SQLite for storage. For production deployments with 
 
 ```yaml
 crowdsieve:
-  replicaCount: 3 # Safe to scale with PostgreSQL
+  replicaCount: 3 # Requires PostgreSQL
   storage:
     type: 'postgres'
     postgres:
@@ -230,6 +264,8 @@ crowdsieve:
       sslRejectUnauthorized: true # Set to false for self-signed certs
       poolSize: 10
 ```
+
+> **OIDC with several replicas:** revoked sessions (back-channel logout, sign-out) are kept in the memory of each pod. Only the pod that received the logout rejects the session; the others accept it until the access token expires. Use one replica if you rely on back-channel logout, or keep the access token lifetime short.
 
 #### Using PostgreSQL with existing secret
 
@@ -308,8 +344,8 @@ crowdsec:
 
     extraVolumes:
       - name: online-api-credentials
-        configMap:
-          name: my-release-crowdsieve-capi-credentials # <release-name>-crowdsieve-capi-credentials
+        secret:
+          secretName: my-release-crowdsieve-online-api-credentials # <release-name>-crowdsieve-online-api-credentials
       # Add the db-config volume for PostgreSQL
       - name: db-config
         configMap:
@@ -417,8 +453,8 @@ crowdsec:
 
     extraVolumes:
       - name: online-api-credentials
-        configMap:
-          name: my-release-crowdsieve-capi-credentials
+        secret:
+          secretName: my-release-crowdsieve-online-api-credentials
       - name: machines-script
         configMap:
           name: my-release-crowdsieve-crowdsec-machines
@@ -859,7 +895,7 @@ Replace `https://crowdsieve.example.com` with your actual dashboard URL:
 ### Via port-forward
 
 ```bash
-kubectl port-forward svc/crowdsieve-crowdsieve 3000:3000 -n security
+kubectl port-forward svc/crowdsieve 3000:3000 -n security
 # Open http://localhost:3000
 ```
 
@@ -872,7 +908,7 @@ If Ingress is configured, access via your configured hostname.
 ### Health Check
 
 ```bash
-kubectl exec -it deploy/crowdsieve-crowdsieve -n security -- \
+kubectl exec -it deploy/crowdsieve -n security -- \
   wget -qO- http://localhost:8080/health
 ```
 
@@ -902,22 +938,27 @@ kubectl delete pvc -l app.kubernetes.io/instance=crowdsieve -n security
 
 ### CrowdSec not sending alerts to CrowdSieve
 
-1. Check the ConfigMap exists:
+1. Check the Secret exists:
 
    ```bash
-   kubectl get configmap -n security | grep capi-credentials
+   kubectl get secret -n security | grep online-api-credentials
    ```
 
-2. Verify the credentials in the ConfigMap:
+2. Verify the credentials in the Secret:
 
    ```bash
-   kubectl get configmap crowdsieve-crowdsieve-capi-credentials -o yaml -n security
+   kubectl get secret crowdsieve-online-api-credentials -n security \
+     -o jsonpath='{.data.online_api_credentials\.yaml}' | base64 -d
    ```
 
 3. Check CrowdSec LAPI logs:
    ```bash
    kubectl logs -l app.kubernetes.io/component=lapi -n security
    ```
+
+### Dashboard answers "Forbidden: unknown host name"
+
+Without authentication, the dashboard only accepts known host names. Add the name you use to `crowdsieve.dashboard.allowedHosts` (a list, or a string separated by commas).
 
 ### Dashboard not accessible
 
@@ -929,7 +970,7 @@ kubectl delete pvc -l app.kubernetes.io/instance=crowdsieve -n security
 
 2. Check service endpoints:
    ```bash
-   kubectl get endpoints crowdsieve-crowdsieve -n security
+   kubectl get endpoints crowdsieve -n security
    ```
 
 ## License

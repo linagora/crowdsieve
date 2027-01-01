@@ -86,6 +86,9 @@ spec:
                 secretKeyRef:
                   name: {{ include "crowdsieve.fullname" . }}-dashboard
                   key: api-key
+            # Host names accepted without authentication (DNS rebinding protection)
+            - name: DASHBOARD_ALLOWED_HOSTS
+              value: {{ include "crowdsieve.dashboardAllowedHosts" . | quote }}
             {{- if .Values.crowdsieve.dashboard.corsOrigin }}
             - name: CORS_ORIGIN
               value: {{ .Values.crowdsieve.dashboard.corsOrigin | quote }}

@@ -2,6 +2,9 @@
 # This example configures both CrowdSieve AND CrowdSec LAPI to use PostgreSQL,
 # enabling High Availability with multiple replicas.
 #
+# Limit: with OIDC authentication, revoked sessions (back-channel logout,
+# sign-out) are not shared between CrowdSieve replicas. See replicaCount below.
+#
 # Prerequisites:
 #   - A PostgreSQL server accessible from the cluster
 #   - Two databases created: one for CrowdSieve, one for CrowdSec
@@ -12,13 +15,17 @@
 #   helm install my-release ./helm/crowdsieve -f ./helm/crowdsieve/values-postgres.yaml -n security --create-namespace
 #
 # IMPORTANT: Replace "my-release" below with your actual Helm release name!
+# If the release name contains "crowdsieve", replace "my-release-crowdsieve" with
+# the release name alone.
 
 # =============================================================================
 # CrowdSieve Configuration with PostgreSQL
 # =============================================================================
 crowdsieve:
   enabled: true
-  # Safe to scale with PostgreSQL
+  # Data is safe to scale with PostgreSQL. With dashboard.oidc.enabled, a revoked
+  # session stays valid on the replicas that did not receive the logout, until the
+  # access token expires: use 1 replica if you rely on back-channel logout.
   replicaCount: 2
 
   image:
@@ -145,8 +152,8 @@ crowdsec:
     # IMPORTANT: Update "my-release" to match your Helm release name!
     extraVolumes:
       - name: online-api-credentials
-        configMap:
-          name: my-release-crowdsieve-capi-credentials       # UPDATE: <release-name>-crowdsieve-capi-credentials
+        secret:
+          secretName: my-release-crowdsieve-online-api-credentials # UPDATE: <release-name>-crowdsieve-online-api-credentials
       - name: db-config
         configMap:
           name: my-release-crowdsieve-crowdsec-db-config     # UPDATE: <release-name>-crowdsieve-crowdsec-db-config

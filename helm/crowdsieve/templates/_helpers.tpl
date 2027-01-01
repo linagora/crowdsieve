@@ -77,6 +77,99 @@ CrowdSieve internal service URL (for CrowdSec LAPI to connect to)
 {{- end }}
 
 {{/*
+Name of the Secret that holds the online_api_credentials.yaml rendered by this
+chart. Not "-capi-credentials": the crowdsec subchart has a Secret named
+<release>-capi-credentials, and fullname may be the release name.
+*/}}
+{{- define "crowdsieve.capiCredentialsSecretName" -}}
+{{- printf "%s-online-api-credentials" (include "crowdsieve.fullname" .) }}
+{{- end }}
+
+{{/*
+Name of the deprecated ConfigMap that held this file up to 0.7.1.
+*/}}
+{{- define "crowdsieve.capiCredentialsLegacyName" -}}
+{{- printf "%s-capi-credentials" (include "crowdsieve.fullname" .) }}
+{{- end }}
+
+{{/*
+Content of online_api_credentials.yaml, mounted by the CrowdSec LAPI.
+*/}}
+{{- define "crowdsieve.capiCredentialsFile" -}}
+url: {{ include "crowdsieve.internalUrl" . }}
+{{- if .Values.capiCredentials.existingSecret }}
+# Credentials are in the Secret {{ .Values.capiCredentials.existingSecret }}: mount it instead of this file
+{{- else if and .Values.capiCredentials.login .Values.capiCredentials.password }}
+login: {{ .Values.capiCredentials.login | quote }}
+password: {{ .Values.capiCredentials.password | quote }}
+{{- else }}
+# WARNING: No CAPI credentials configured
+# Set capiCredentials.login and capiCredentials.password in values
+# Or use capiCredentials.existingSecret to reference an existing secret
+{{- end }}
+{{- end }}
+
+{{/*
+"true" when one of the LAPI volumes mounts the given ConfigMap or Secret, empty
+otherwise. Arguments: volumes, kind (configMap or secret), name.
+*/}}
+{{- define "crowdsieve.volumeMounted" -}}
+{{- $args := . }}
+{{- $nameKey := ternary "secretName" "name" (eq .kind "secret") }}
+{{- $found := false }}
+{{- range .volumes }}
+{{- $source := get . $args.kind | default dict }}
+{{- if eq (get $source $nameKey | toString) $args.name }}
+{{- $found = true }}
+{{- end }}
+{{- $projected := .projected | default dict }}
+{{- range $projected.sources }}
+{{- $source := get . $args.kind | default dict }}
+{{- if eq (get $source "name" | toString) $args.name }}
+{{- $found = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if $found }}true{{ end }}
+{{- end }}
+
+{{/*
+"true" when crowdsec.lapi.extraVolumes still mounts the CAPI credentials from
+the ConfigMap rendered by chart versions up to 0.7.1, empty otherwise.
+*/}}
+{{- define "crowdsieve.capiCredentialsLegacyMount" -}}
+{{- include "crowdsieve.volumeMounted" (dict "volumes" .Values.crowdsec.lapi.extraVolumes "kind" "configMap" "name" (include "crowdsieve.capiCredentialsLegacyName" .)) }}
+{{- end }}
+
+{{/*
+"true" when crowdsec.lapi.extraVolumes mounts capiCredentials.existingSecret.
+*/}}
+{{- define "crowdsieve.capiExistingSecretMounted" -}}
+{{- include "crowdsieve.volumeMounted" (dict "volumes" .Values.crowdsec.lapi.extraVolumes "kind" "secret" "name" .Values.capiCredentials.existingSecret) }}
+{{- end }}
+
+{{/*
+Host names accepted by the dashboard when it runs without authentication:
+ingress hosts, public URL, service names and dashboard.allowedHosts.
+*/}}
+{{- define "crowdsieve.dashboardAllowedHosts" -}}
+{{- $service := include "crowdsieve.fullname" . }}
+{{- $hosts := list (printf "%s.%s" $service .Release.Namespace) (printf "%s.%s.svc" $service .Release.Namespace) (printf "%s.%s.svc.cluster.local" $service .Release.Namespace) }}
+{{- if .Values.crowdsieve.ingress.enabled }}
+{{- range .Values.crowdsieve.ingress.hosts }}
+{{- $hosts = append $hosts .host }}
+{{- end }}
+{{- end }}
+{{- $hosts = append $hosts .Values.crowdsieve.dashboard.publicUrl }}
+{{- $allowedHosts := .Values.crowdsieve.dashboard.allowedHosts | default list }}
+{{- if kindIs "string" $allowedHosts }}
+{{- $allowedHosts = splitList "," (nospace $allowedHosts) }}
+{{- end }}
+{{- $hosts = concat $hosts $allowedHosts }}
+{{- $hosts | compact | uniq | join "," }}
+{{- end }}
+
+{{/*
 Dashboard API key - use provided value, existing secret value, or generate a new one.
 Priority: 1) User-provided value, 2) Existing secret value (for upgrades), 3) New random value
 */}}

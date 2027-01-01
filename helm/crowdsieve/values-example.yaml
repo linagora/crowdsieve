@@ -128,13 +128,15 @@ crowdsec:
         subPath: online_api_credentials.yaml
         readOnly: true
 
-    # IMPORTANT: The ConfigMap name must match your release name!
+    # IMPORTANT: The Secret name must match your release name!
     # If helm install is: helm install crowdsieve ./helm/crowdsieve
-    # Then ConfigMap name is: crowdsieve-crowdsieve-capi-credentials
+    # Then Secret name is: crowdsieve-online-api-credentials
+    # Pattern: <fullname>-online-api-credentials, where <fullname> is the release
+    # name when it contains "crowdsieve", otherwise <release-name>-crowdsieve
     extraVolumes:
       - name: online-api-credentials
-        configMap:
-          name: crowdsieve-crowdsieve-capi-credentials
+        secret:
+          secretName: crowdsieve-online-api-credentials
 
     persistentVolume:
       data:
